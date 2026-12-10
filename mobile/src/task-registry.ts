@@ -3,6 +3,8 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { parseNetworkRoutingPolicy } from "./network-routing.js";
 import { isIphOrderPreflightParams } from "./iph-order-preflight.js";
+import { parseIphPreviewParams } from "./iph-order-preview-flow.js";
+import { IPH_PREVIEW_TIMEOUT_MS } from "./iph-order-preview.js";
 
 /** 手机本地可信脚本定义。 */
 export interface RegisteredTaskScript {
@@ -15,6 +17,13 @@ export interface RegisteredTaskScript {
 }
 
 const REGISTRY: readonly RegisteredTaskScript[] = [
+  {
+    scriptId: "iph-order.preview",
+    kind: "client",
+    version: 1,
+    defaultTimeoutMs: IPH_PREVIEW_TIMEOUT_MS,
+    maxTimeoutMs: IPH_PREVIEW_TIMEOUT_MS,
+  },
   {
     scriptId: "iph-order.preflight",
     kind: "client",
@@ -128,6 +137,9 @@ export function validateRegisteredTaskParams(
   params: Record<string, unknown>,
   taskTimeoutMs?: number,
 ): string | null {
+  if (scriptId === "iph-order.preview") {
+    return parseIphPreviewParams(params) ? null : "Invalid checkout-only preview parameters";
+  }
   if (scriptId === "iph-order.preflight") {
     return isIphOrderPreflightParams(params)
       ? null

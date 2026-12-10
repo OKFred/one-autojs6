@@ -2,11 +2,13 @@ import type { Context } from "hono";
 import { AutojsService } from "../service/autojs.service.js";
 import type { TrustedScriptId } from "../service/node-server.service.js";
 import type { TaskPriority } from "../service/node-server.service.js";
+import { parseIphPreviewParams } from "../../../mobile/src/iph-order-preview-flow.js";
 
 const autojsService = AutojsService.getInstance();
 
 const trustedScriptIds: TrustedScriptId[] = [
   "iph-order.preflight",
+  "iph-order.preview",
   "device.apps.list",
   "app.install",
   "app.version.check",
@@ -31,7 +33,7 @@ function isTrustedScriptId(value: string): value is TrustedScriptId {
  *   post:
  *     tags: [任务]
  *     summary: 下发已注册的手机可信脚本
- *     description: preemptRunning 会强制停止同级或更低优先级任务。TikTok、安装、下载、更新和网络切换可能已经产生不可回滚副作用。iph-order.preflight 仅接受空 params，需在目标手机显式启用；只枚举 iPhone，不操作界面。
+ *     description: preemptRunning 会强制停止同级或更低优先级任务。iph-order.preflight 仅接受空 params；iph-order.preview 只接受 previewId、shop、items、可选 pref 和 budgetFen，不可抢占、清空购物车、提交订单或支付。
  *     requestBody:
  *       required: true
  *       content:
@@ -92,6 +94,9 @@ export async function createTask(c: Context) {
     )) {
       return c.json({ ok: false, message: "iph-order.preflight accepts only an empty params object", data: {} }, 400);
     }
+    if (body.scriptId === "iph-order.preview" && (!parseIphPreviewParams(body.params) || body.preemptRunning === true || (body.timeout !== undefined && (typeof body.timeout !== "number" || !Number.isInteger(body.timeout) || body.timeout < 30 || body.timeout > 300)))) {
+      return c.json({ ok: false, message: "Invalid checkout-only preview parameters or timeout", data: {} }, 400);
+    }
     if (
       body.priority !== undefined &&
       body.priority !== "LOW" &&
@@ -120,7 +125,7 @@ export async function createTask(c: Context) {
         400,
       );
     }
-    const timeout = Number.parseInt(String(body.timeout || (body.scriptId === "iph-order.preflight" ? "30" : "120")), 10);
+    const timeout = Number.parseInt(String(body.timeout || (body.scriptId === "iph-order.preflight" ? "30" : body.scriptId === "iph-order.preview" ? "300" : "120")), 10);
     const task = await autojsService.dispatchTask(
       body.scriptId,
       body.params || {},
