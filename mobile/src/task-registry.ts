@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { parseNetworkRoutingPolicy } from "./network-routing.js";
+import { isIphOrderPreflightParams } from "./iph-order-preflight.js";
 
 /** 手机本地可信脚本定义。 */
 export interface RegisteredTaskScript {
@@ -14,6 +15,13 @@ export interface RegisteredTaskScript {
 }
 
 const REGISTRY: readonly RegisteredTaskScript[] = [
+  {
+    scriptId: "iph-order.preflight",
+    kind: "client",
+    version: 1,
+    defaultTimeoutMs: 30_000,
+    maxTimeoutMs: 30_000,
+  },
   {
     scriptId: "device.apps.list",
     kind: "autojs",
@@ -120,6 +128,11 @@ export function validateRegisteredTaskParams(
   params: Record<string, unknown>,
   taskTimeoutMs?: number,
 ): string | null {
+  if (scriptId === "iph-order.preflight") {
+    return isIphOrderPreflightParams(params)
+      ? null
+      : "iph-order.preflight accepts only an empty params object";
+  }
   if (scriptId === "device.network.routing.apply") {
     try {
       parseNetworkRoutingPolicy(params);

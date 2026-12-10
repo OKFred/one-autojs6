@@ -1,0 +1,111 @@
+# Pixel iPhone 只读预检与发布门禁
+
+## 当前交付边界
+
+新增 `iph-order.preflight` v1。它由 Termux Node 执行，不启动 AutoJS UI 脚本，
+不读取截图、不点击 iPhone、不调用外卖包、不下单，也不读取 Magpie/Cloudflare 配置。
+默认 `allowedScriptIds` **不包含**此能力；只有目标 Pixel 的独立环境配置显式加入后才可执行。
+能力上报仅列出本机启用的脚本，不能把代码已注册误认为已启用。
+
+发布版本为 `v2.1.31`。部署、目标设备启用和真机验收须分别确认；代码提交或制品上传
+不代表手机已经升级。本改动不修改 `node_server`，也不包含外卖业务执行入口。
+
+## 固定协议
+
+- `scriptId`: `iph-order.preflight`，`scriptVersion`: `1`。
+- `params`: 只能是 `{}`；不接受路径、命令、argv、URL、环境变量或凭据。
+- 默认任务超时 30 秒；实际命令硬上限 10 秒，任务剩余时间更短时服从剩余时间。
+- 只运行 `/data/data/com.termux/files/home/.local/bin/iph`，固定 argv 为 `["devices"]`。
+- 使用本机已经安装的 Termux 移植包装器；不下发或执行 Mac 的 Darwin 二进制。
+- 先检查 Termux Node 路径、Node >=22、包装器及其父目录的归属/权限。
+  拒绝符号链接、非可信所有者、组/其他用户可写路径、setuid/setgid 包装器。
+- 以 Termux 应用 UID/GID 执行，不以共享客户端的 root 身份执行。
+  不继承客户端环境变量；只提供固定 HOME/PREFIX/PATH/TMPDIR/LANG。
+- 禁用 shell 命令拼接；stderr 丢弃，stdout 只在内存暂存且最多 256 KiB。
+  超时/输出超限终止独立进程组，等待进程关闭后才释放队列。
+- 只读取输出的顶层 `ok`、`discovery_error`、`devices[*].ready`。
+  原始输出/异常消息、设备序列号、地址、设备名和配置正文不得写入结果、日志或制品。
+- 结果沿用 v2 结果 outbox、HTTP/MQTT 可信通道及现有 taskId 幂等逻辑。
+
+合成成功结果中的 `data`：
+
+```json
+{
+  "nodeVersion": "v22.12.0",
+  "nodeSupported": true,
+  "wrapperStatus": "executable",
+  "readyCount": 1
+}
+```
+
+`readyCount=null` 表示未可靠完成探测，不能当作 0；0 表示可靠枚举但没有 ready 设备。
+`ready` 是既有 `iph devices` 的连接/配对检查结果，不代表 UI 自动化、模型鉴权或下单可用。
+此任务使用现有 client-kind 的 STARTING 状态，执行期间不可人工取消/抢占；最多等待命令的
+10 秒上限及进程关闭，排队时仍可取消。不要误显示为可取消的 AutoJS engine。
+
+| 结果码 | 含义 |
+| --- | --- |
+| `OK` | Node 满足要求，命令成功且至少一台 ready |
+| `IPH_UNSUPPORTED_HOST` | 非固定 Termux Node 运行环境 |
+| `IPH_NODE_VERSION_UNSUPPORTED` | Node 未达到 22，或版本无法确认 |
+| `IPH_NOT_INSTALLED` | 固定安装路径不存在 |
+| `IPH_UNSAFE_INSTALLATION` | 路径归属、链接或权限不符合要求 |
+| `IPH_NOT_EXECUTABLE` / `IPH_EXEC_FAILED` | 包装器无法执行、解释器/依赖缺失或进程失败 |
+| `IPH_INVALID_OUTPUT` | JSON、ready 字段或发现结果不可确认 |
+| `IPH_NO_READY_DEVICE` | 枚举成功，但 readyCount 为 0 |
+| `IPH_OUTPUT_TOO_LARGE` | 输出超过上限，已停止进程组 |
+| `IPH_PREFLIGHT_TIMEOUT` | 命令达到 10 秒或任务剩余时间耗尽 |
+
+## 目标 Pixel 的最小发布顺序（尚未执行）
+
+1. 用设备精确 Topic 的新鲜非 retained task-state + presence 再检查在线、空闲。
+   不能用旧 retained 快照断言当前空闲；若有运行/排队任务、运维或远控会话，先协调窗口。
+2. 经代码审阅后使用新 `vX.Y.Z`，不能覆盖既有 v2.1.30。
+   沿用 `scripts/build-mobile-release.mjs` / `scripts/publish-mobile-release.mjs` 的
+   HTTPS 制品、归档摘要、manifest 和逐文件摘要校验。手机无需访问 GitHub 或 npm。
+3. 只为该 Pixel 创建独立环境 revision，在**完整保留已有白名单**的基础上加入
+   `iph-order.preflight`。配置是覆盖语义，不能仅写一个新脚本导致旧功能失效；不把此能力加入默认配置。
+4. 若通过 One Gate/Node Server 作为任务中心，需要其可信脚本目录先接受这个固定 ID/空参数契约。
+   本补丁只更新 PC 兼容入口和 Mobile；没有修改服务器目录。配置了 `NODE_SERVER_BASE_URL` 时
+   不可为了绕过目录而偷偷改用直连 MQTT。独立模式仍只能经既有认证控制入口/精确设备 Topic。
+5. 通过现有管理部署接口创建有台账的 `GRACEFUL` 部署。
+   部署会暂停任务接收、取消等待队列、关闭运维/远控会话；等待当前运行任务后才激活。
+   激活会重启**共享 Node 客户端**，短暂中断 MQTT、心跳和事件监听，不能声称无影响。
+   保留上一健康 release/revision；supervisor 约 90 秒内未就绪会自动回滚。
+6. 部署前确认部署事件 HTTPS 回调健康；历史部署事件曾有 422，MQTT PUBACK 不等于后台落库。
+   若回调仍失败，先修复/协调控制面，不能伪造部署记录或只凭 PUBACK 宣称生产成功。
+7. 等待新版 info、当前 ONLINE/空队列，然后以显式目标、`LOW`、`preemptRunning=false`、
+   空参数、30 秒任务期限下发一次预检，核对 taskId/traceId/设备一致的终态。
+8. readyCount>0 后，再由负责业务聊天处理鉴权和外卖包接入；本预检不解锁任何支付或下单动作。
+
+## 后续无依赖 iph-order 包（只有方案，不新增执行入口）
+
+协作聊天交付的候选包：`iph-order-termux.tar.gz`，19,997 字节，SHA-256：
+`a085b3012f2a66d1ff51380523db2bdfc4f6ac141a7951fe057b8ac28f372637`。
+本地核对摘要及归档路径；包内入口为 `iph-order/app/shangou-order.js`，
+Termux shell 启动器为 `iph-order/iph-order`。尚未在 Pixel 运行，也未验收其业务安全性。
+
+以后把审核通过的纯 JS 包纳入一个**新的完整 Mobile release**，置于 release 内固定
+`iph-order/` 子目录，在构建脚本显式复制并纳入同一 manifest 的逐文件哈希。
+不要直接把这个独立 tar 当作 Mobile release：它没有客户端 manifest/激活结构，当前部署器不会接受。
+手机无需 git pull、npm install 或任意 URL 脚本下载；升级客户端和业务代码都由受控制品完成。
+此复制步骤和业务任务注册要等包定稿及后续授权再实现。
+
+业务包之后以固定 Node 路径 + release 内固定 JS 入口调用，另定义严格业务参数白名单；
+不得暴露 launcher 的任意 argv、`IPH_BIN`、PATH、URL 或可执行文件覆写。
+本次不会运行包内 `--dry-run`，因为业务 dry-run 也可能读取/操作界面，不能冒充纯设备预检。
+
+鉴权配置由业务聊天单独在手机私有目录准备：
+`/data/data/com.termux/files/home/.config/one-iphone-ts/magpie.json`。
+权限 `0600`、Termux 用户所有，父目录私有。字段名为
+`baseUrl`、`gatewayKey`、`accessClientId`、`accessClientSecret`；不传正文、不输出值。
+配置不得进入仓库、构建产物、MQTT 任务参数、共享环境 JSON 或线上日志；预检根本不读取它。
+
+## 可能仍需手机本地处理的情况
+
+- 若 Node <22：需受控升级 Termux Node；本任务不运行 pkg/npm/更新命令。
+- 若包装器缺失/权限错误：需恢复此前审核过的 Termux 构建及固定包装器，不能复制 macOS 二进制。
+- 若 readyCount=0：检查 iPhone 与 Pixel 的实际可达性和既有配对；首次信任/解锁/配对确认
+  仍需人在 iPhone 上完成。仅 Pixel MQTT 在线无法证明 Apple 服务可达。
+- SSH/ADB 都不可用且上述本地条件不满足时，现有白名单不能凭空获得远程 shell。
+  不绕过白名单；由现场协助或恢复已有受控连接后处理。
