@@ -56,7 +56,7 @@
 | `IPH_OUTPUT_TOO_LARGE` | 输出超过上限，已停止进程组 |
 | `IPH_PREFLIGHT_TIMEOUT` | 命令达到 10 秒或任务剩余时间耗尽 |
 
-## 目标 Pixel 的最小发布顺序（尚未执行）
+## 目标 Pixel 的最小发布顺序
 
 1. 用设备精确 Topic 的新鲜非 retained task-state + presence 再检查在线、空闲。
    不能用旧 retained 快照断言当前空闲；若有运行/排队任务、运维或远控会话，先协调窗口。
@@ -80,8 +80,9 @@
 
 ## 后续无依赖 iph-order 包（只有方案，不新增执行入口）
 
-协作聊天交付的候选包：`iph-order-termux.tar.gz`，19,997 字节，SHA-256：
-`a085b3012f2a66d1ff51380523db2bdfc4f6ac141a7951fe057b8ac28f372637`。
+协作聊天交付的候选包（2026-12-10 最新修订）：`iph-order-termux.tar.gz`，20,092 字节，SHA-256：
+`4e2588688c2192a162ad97e05652461499a0e323e149f51cdd1e1aa3fe0b33d5`。
+此包不包含在 v2.1.31 预检版本中；此前记录的候选包摘要不再用于后续业务发布。
 本地核对摘要及归档路径；包内入口为 `iph-order/app/shangou-order.js`，
 Termux shell 启动器为 `iph-order/iph-order`。尚未在 Pixel 运行，也未验收其业务安全性。
 
@@ -109,3 +110,22 @@ Termux shell 启动器为 `iph-order/iph-order`。尚未在 Pixel 运行，也�
   仍需人在 iPhone 上完成。仅 Pixel MQTT 在线无法证明 Apple 服务可达。
 - SSH/ADB 都不可用且上述本地条件不满足时，现有白名单不能凭空获得远程 shell。
   不绕过白名单；由现场协助或恢复已有受控连接后处理。
+
+## 发布记录：2026-12-10
+
+- 代码提交 `155b97c` 已推送 `master`，不可变标签 `v2.1.31` 指向此提交。
+- [发布流水线](https://github.com/OKFred/one-autojs6/actions/runs/48518689795) 成功：
+  Linux Mobile 类型检查/测试、两次可重现构建和服务端发布步骤均通过。
+  本地 PC 114 项测试及 Mobile/PC 类型检查通过。
+- 管理后台发布接口只读复核：`v2.1.31 / PUBLISHED`，5,186,662 字节，SHA-256
+  `db1f84dbf0ed816544616676bce70cf67dabfed9857b2b7f0a6bce94f892b260`。
+- 已收到目标 Pixel 新鲜、非 retained 的空任务快照，心跳也恢复到在线窗口；
+  静态信息仍报告 `v2.1.30 / development / r14`。
+- **手机部署和重启未执行**。管理后台部署台账仍为 `v2.1.22 / development / r2`，
+  没有保存手机当前 r14 的完整配置。旧发布曾由本地 ADB 预分发；临时 r14 备份已清理。
+  当前管理部署会写入整份环境 JSON，因此直接套用 r2 会丢失手机现有设置。
+- ADB 当前没有已连接设备；现有手机任务/运维白名单没有读取配置正文的能力。
+  需恢复已有受控 ADB/Termux SSH 连接或取得可信的当前 r14 配置，完成管理台账对齐后，
+  再继续 GRACEFUL 激活和真机预检。不开放任意 shell、不猜测旧配置、不伪造部署成功记录。
+- 还需在受控任务入口确认新脚本 ID 的支持；本轮没有修改 `node_server`，
+  没有传递业务凭据、执行外卖包或操作 iPhone。
