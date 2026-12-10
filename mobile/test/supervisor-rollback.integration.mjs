@@ -4,6 +4,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 if (process.platform === "win32") {
   console.log("supervisor rollback integration skipped on Windows");
@@ -79,7 +80,7 @@ setInterval(() => {}, 1000);
   );
   fs.writeFileSync(
     path.join(failingRelease, "entrypoint.mjs"),
-    "process.exit(1);\n",
+    "throw new TypeError('PRIVATE_TOKEN_123456789012345');\n",
   );
   const healthy = descriptor(
     healthyDeploymentId,
@@ -93,6 +94,11 @@ setInterval(() => {}, 1000);
     failingRelease,
     "staging",
   );
+  const synchronousFailure = process.env.SUPERVISOR_TEST_FAILURE === "environment";
+  if (synchronousFailure) {
+    failing.secretPath = path.join(temporaryRoot, "invalid-private.env");
+    fs.writeFileSync(failing.secretPath, "PRIVATE_TOKEN_123456789012345\n");
+  }
   fs.writeFileSync(
     path.join(temporaryRoot, "active.json"),
     `${JSON.stringify(healthy)}\n`,
@@ -127,6 +133,29 @@ setInterval(() => {}, 1000);
   assert.equal(outcome.phase, "ROLLED_BACK");
   assert.equal(outcome.code, "HEALTH_CHECK_FAILED");
   assert.equal(active.releaseVersion, "v-good");
+  const startupLog = fs.readFileSync(path.join(temporaryRoot, "logs/supervisor/startup.jsonl"), "utf8");
+  assert.equal(startupLog.includes("PRIVATE_TOKEN_123456789012345"), false);
+  const diagnosticRecords = startupLog.trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(diagnosticRecords.some((record) => record.errorName === (synchronousFailure ? "Error" : "TypeError")));
+  assert.ok(diagnosticRecords.some((record) => record.event === "EXIT_BEFORE_READY"));
+  assert.ok(diagnosticRecords.some((record) => record.event === "ROLLBACK"));
+  if (!synchronousFailure) {
+    const { stopCandidate } = await import(pathToFileURL(supervisorPath).href);
+    const stubborn = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},1000)"], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      await Promise.race([
+        once(stubborn.stdout, "data"),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Candidate fixture did not start")), 5_000).unref()),
+      ]);
+      await stopCandidate(stubborn);
+      assert.equal(stubborn.signalCode, "SIGKILL");
+    } finally {
+      if (stubborn.pid && stubborn.exitCode === null && stubborn.signalCode === null) {
+        stubborn.kill("SIGKILL");
+        await Promise.race([once(stubborn, "exit"), new Promise(resolve => setTimeout(resolve, 2_000))]);
+      }
+    }
+  }
   assert.equal(
     fs.realpathSync(path.join(temporaryRoot, "current")),
     healthyRelease,

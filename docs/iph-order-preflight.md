@@ -154,3 +154,44 @@ Termux shell 启动器为 `iph-order/iph-order`。尚未在 Pixel 运行，也�
   没有读取 supervisor 启动日志的能力，ADB 当前也没有已连接设备。
   在取得受控启动日志或恢复既有设备维护连接前，不盲目重试、不放宽健康门禁，
   不新增任意 shell。`iph-order.preflight` 尚未真机执行；没有运行外卖包或操作 iPhone。
+
+## ADB 恢复、脱敏日志与部署验收：2026-12-10 至 2026-12-11
+
+- ADB 重新连接后读取了手机当前 r14：完整文件 SHA-256 为
+  `d45f34fb45259702d4d436ad617d1b68ed10cbeb6f943b07b68c0d1649f26dd0`，
+  与历史恢复配置一致；r3 保留其全部字段，仅新增包含原 10 项能力的 11 项白名单。
+- 修改前在手机部署根目录的 `recovery-startup-*` 私有目录备份 bootstrap、设备配置、
+  环境修订、本地密钥、持久状态、active 和 previous-healthy。备份目录为 `0700`，
+  不把密钥或完整设备标识导出到仓库、MQTT 或浏览器。
+- 升级独立 supervisor 为 `1.0.2`，没有覆盖不可变 v2.1.31 制品，也没有修改 node_server。
+  最终部署文件 SHA-256：
+  `23f0c062c32e2acd8a1c9a29165c9aa5498f06ddf45b1e2ca5d4a273021f2aeb`。
+  `logs/supervisor/startup.jsonl` 只记录生命周期、白名单错误类型/代码、清单内源码位置、
+  退出码和信号；不保存原始 stderr、环境值、命令输出或源码片段。文件 `0600`，
+  约 1 MiB 轮转并只保留一份历史；单行输入和堆栈数量有界。
+- 同时处理 spawn error、已退出进程的等待，以及 ready 文件与进程退出之间的竞争。
+  环境构造同步失败也进入回滚；回滚在 SIGTERM 后继续确认退出，必要时 SIGKILL，
+  不能在候选进程仍存活时启动上一版本。未放宽 90 秒健康门禁。
+- 通过原管理后台创建第二次 GRACEFUL 部署
+  `d6b0c3c0-55fe-4add-b75b-eabaad8be62e`。23:47:30 启动 v2.1.31，
+  23:47:48 写入 READY（约 18.5 秒）；后台显示 `SUCCEEDED / DEPLOYMENT_READY`。
+  当前为 `v2.1.31 / development / r3`，回滚组合仍为 `v2.1.30 / development / r14`。
+- **此前健康失败未复现，历史根因仍不能确定。** 原 stdout/stderr 被丢弃，不能把本次成功
+  归因于某个未经证实的业务修复；本次已确认并修复的是可观测性和上述回滚边界。
+- 最终 ADB 校验：仅一个客户端进程；1,285 个 manifest 文件全部匹配；原 r14 文件、
+  两个本地私有配置文件、TikTok 发布幂等账本均与备份逐字节一致；结果 outbox 为空。
+- 现有 PC 独立认证控制器仅绑定本机的临时验收入口：无令牌/错误令牌均返回 401。
+  `app.version.check` 任务 `2754823c-a9cf-4680-b82d-a78f41303f9e`
+  返回 `SUCCESS / OK`，AutoJS6 `6.7.0`；设备、脚本、taskId 和 traceId 匹配。
+  最终 supervisor 补丁重启后再验任务 `c36714f4-bd0b-4810-8a52-341eef765b87` 同样通过，
+  最新任务快照为空队列，心跳在在线窗口内。
+- `iph-order.preflight` 任务 `043191f6-28e8-4f49-937c-a8a75504667d`
+  正确回传 `FAILURE / IPH_UNSAFE_INSTALLATION`：Termux Node `v24.18.0` 满足版本要求，
+  但 Termux `files` 与 `home/.local` 目录实际为 `0777`，被既有安全校验拒绝。
+  没有修改这些共享目录权限、放宽安全校验或执行 `iph devices`；readyCount 尚未确认。
+  此结果不能称为 iPhone 业务接入成功。
+- PC 114 项测试、Mobile 测试及两端类型检查通过；手机隔离测试验证异常退出回滚、
+  环境构造失败回滚及忽略 SIGTERM 后的强制终止。Windows 跳过的 Linux 集成测试
+  已另外在手机隔离临时目录执行。验收入口已关闭，未发布 TikTok、切换网络或操作 iPhone。
+- 本轮未声称覆盖 supervisor 自身或系统在激活事务中途崩溃的恢复；残留 pending 的
+  启动恢复仍是独立待办。本次验证的是 supervisor 存活时的候选启动失败/超时回滚。
