@@ -87,6 +87,7 @@ import type { NetworkRoutingStatus } from "./network-routing.js";
 import { createHttpReportError } from "./report-error.js";
 import { PhoneHealthReporter } from "./phone-health.js";
 import { runIphOrderPreflight } from "./iph-order-preflight.js";
+import { runIphOrderPreview } from "./iph-order-preview.js";
 
 const currentFile = fileURLToPath(import.meta.url);
 const sourceDirectory = path.dirname(currentFile);
@@ -367,6 +368,7 @@ const queuedTaskIds = new Set<string>();
 const deliveringResultIds = new Set<string>();
 let activeTask: ActiveTask | null = null;
 let isStartingTask = false;
+let iphPreviewOperation: { taskId: string; abort: AbortController } | null = null;
 let startingTask: {
   request: DeviceTaskRequest;
   enqueuedAt: number;
@@ -450,8 +452,8 @@ function publishTaskState(): void {
           startedAt: activeTask.startedAt,
           launched: activeTask.launched,
         }
-      : null,
-    starting: startingTask,
+      : iphPreviewOperation && startingTask ? { ...startingTask, launched: true } : null,
+    starting: iphPreviewOperation ? null : startingTask,
     queue: taskQueue,
   });
   const serialized = JSON.stringify(snapshot);
@@ -1412,6 +1414,11 @@ async function handleTaskControl(value: unknown): Promise<void> {
     return;
   }
 
+  if (iphPreviewOperation?.taskId === command.taskId) {
+    iphPreviewOperation.abort.abort();
+    return;
+  }
+
   const current = activeTask;
   if (
     !current ||
@@ -1477,6 +1484,7 @@ function cancelQueuedTasksForDeployment(deploymentId: string): void {
 async function forceStopActiveTaskForDeployment(
   deploymentId: string,
 ): Promise<boolean> {
+  iphPreviewOperation?.abort.abort();
   for (
     let attempt = 0;
     isStartingTask && !activeTask && attempt < 40;
@@ -1671,6 +1679,29 @@ async function executeTask(
       "NETWORK_ROUTING_ACTIVE",
       "Disable persistent network routing before using device.network.switch",
     );
+    return;
+  }
+
+  if (request.scriptId === "iph-order.preview") {
+    if (request.preemptRunning || opsSessionManager.isActive() || remoteSessionPeer?.isActive()) {
+      rejectQueuedTask(request, "IPH_PREVIEW_CONTROL_BUSY", "Preview cannot preempt or share a device control session");
+      return;
+    }
+    const startedAt = Date.now();
+    const abort = new AbortController();
+    iphPreviewOperation = { taskId: request.taskId, abort };
+    try {
+      publishTaskState();
+      const result = await runIphOrderPreview(request.params, Math.min(remainingTaskMs, config.tasks.maxTimeoutMs, request.expiresAt - Date.now()), sharedStateDirectory, abort.signal);
+      publishTaskResult(request, startedAt, result.status, result.code, result.message, result.data);
+    } catch {
+      publishTaskResult(request, startedAt, "FAILURE", "IPH_PREVIEW_FAILED", "Checkout preview stopped; do not retry automatically");
+    } finally {
+      iphPreviewOperation = null;
+      queuedTaskIds.delete(request.taskId);
+      clearTaskStarting(request.taskId);
+      setTimeout(processNextTask, 100);
+    }
     return;
   }
 
@@ -2151,6 +2182,10 @@ async function enqueueTask(value: unknown): Promise<void> {
     );
     return;
   }
+  if (request.scriptId === "iph-order.preview" && request.preemptRunning) {
+    publishTaskResult(request, Date.now(), "REJECTED", "IPH_PREVIEW_CONTROL_BUSY", "Preview cannot preempt another task");
+    return;
+  }
   if (deploymentBlockId) {
     publishTaskResult(
       request,
@@ -2284,7 +2319,7 @@ const opsSessionManager = new DeviceOpsSessionManager({
   allowedWsOrigins: config.ops.allowedWsOrigins,
   executor: opsExecutor,
   isDeploymentBlocked: () => Boolean(deploymentBlockId),
-  isRemoteControlBlocked: () => Boolean(remoteSessionPeer?.isActive()),
+  isRemoteControlBlocked: () => Boolean(remoteSessionPeer?.isActive() || iphPreviewOperation),
   publishEvent: publishOpsEvent,
 });
 

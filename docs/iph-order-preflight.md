@@ -195,3 +195,37 @@ Termux shell 启动器为 `iph-order/iph-order`。尚未在 Pixel 运行，也�
   已另外在手机隔离临时目录执行。验收入口已关闭，未发布 TikTok、切换网络或操作 iPhone。
 - 本轮未声称覆盖 supervisor 自身或系统在激活事务中途崩溃的恢复；残留 pending 的
   启动恢复仍是独立待办。本次验证的是 supervisor 存活时的候选启动失败/超时回滚。
+
+## 结算预览任务 `iph-order.preview`（v2.1.32）
+
+目标 Pixel 环境需显式启用此 ID；默认配置不启用，不新增 `node_server` 能力。
+使用现有认证 PC 兼容入口，通过 MQTT 下发。例如：
+
+```json
+{
+  "scriptId": "iph-order.preview",
+  "params": {
+    "previewId": "11111111-1111-4111-8111-111111111111",
+    "shop": "示例店",
+    "items": ["示例商品"],
+    "pref": "不辣",
+    "budgetFen": 3450
+  },
+  "priority": "LOW",
+  "preemptRunning": false,
+  "timeout": 300
+}
+```
+
+- `previewId` 用唯一 UUID v4，同一个 ID 在设备私有记录中仅尝试一次。超时、失败或动作不确定时，
+  先人工核对购物车；不能自动重试，不把不确定动作当作未发送。
+- 复用交付包的 iPhone 发现、支付宝/闪购阶段识别和结算核对方式，将生产路径限定为规则动作。
+  只有唯一 ready iPhone、唯一目标和可核实空购物车才继续。不启用交付包的任意 CLI 参数、
+  自动清空、截图、模型点击、选址、提交或支付分支。
+- 对潜在点击在最新树里核对前台 App、页面、目标 ID、文字和位置；到达结算即停止操作。
+  商品数量、所需口味与含费总价均可核实才报告成功。只回传结算是否已验证、总价分、件数及
+  永不提交/支付标志；不返回读屏、设备序列号、地址、截图或 stderr。
+- Magpie 仅做启动前可用性检查（固定 HTTPS `/v1/models`），不接收读屏或商品数据。
+  Pixel 的 `.config` 父目录原权限较宽，生产配置固定放在 `~/.one-autojs6-private/magpie.json`，
+  目录 `0700`、文件 `0600`、Termux 用户所有。不得通过任务、模板或制品传递或覆盖。
+- 不改变已有预检的 10 秒窗口或 supervisor 90 秒健康门禁。通过 GRACEFUL 部署，保留上一健康组合。
