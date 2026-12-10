@@ -229,3 +229,17 @@ Termux shell 启动器为 `iph-order/iph-order`。尚未在 Pixel 运行，也�
   Pixel 的 `.config` 父目录原权限较宽，生产配置固定放在 `~/.one-autojs6-private/magpie.json`，
   目录 `0700`、文件 `0600`、Termux 用户所有。不得通过任务、模板或制品传递或覆盖。
 - 不改变已有预检的 10 秒窗口或 supervisor 90 秒健康门禁。通过 GRACEFUL 部署，保留上一健康组合。
+
+### Pixel 真机验收（2026-12-11）
+
+- 不可变发布 `v2.1.32`（`d49e3dd`）通过[发布流水线](https://github.com/OKFred/one-autojs6/actions/runs/48599195946)。
+  `d0735898-2573-4748-a092-a474a264949e` 经 GRACEFUL 部署，约 2.5 秒通过启动健康门禁，
+  后台记录 `SUCCEEDED / DEPLOYMENT_READY`。当前是 `v2.1.32 / development / r4`，
+  上一健康组合 `v2.1.31 / development / r3` 可回滚；ADB 逐字段核对原配置无需迁移，
+  原 11 个脚本完整，r4 只新增 `iph-order.preview`。
+- Pixel 私有文件载入原有设备专用 Access 与 Magpie 凭据；从 Pixel 请求 `/v1/models` 返回 `200`，
+  日志和任务均未携带凭据或 iPhone 界面数据。旧 `app.version.check` 回传成功，原预检 `readyCount=1`。
+- MQTT 真机预览 `e73cd7be-d38e-4584-976d-145395f81133` 回传
+  `FAILURE / IPH_PREVIEW_STAGE_UNCONFIRMED`。未到结算，未发送点击、未改购物车、未提交或支付。
+  之后只读核对确认前台目标应用，但没有在当前无障碍树检出支持的闪购极速版入口或闪购页面标志。
+  要继续，请人工打开目标应用闪购首页，并按需核对购物车；不自动重放第一次预览。
