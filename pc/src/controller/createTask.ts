@@ -6,6 +6,7 @@ import type { TaskPriority } from "../service/node-server.service.js";
 const autojsService = AutojsService.getInstance();
 
 const trustedScriptIds: TrustedScriptId[] = [
+  "iph-order.preflight",
   "device.apps.list",
   "app.install",
   "app.version.check",
@@ -30,7 +31,7 @@ function isTrustedScriptId(value: string): value is TrustedScriptId {
  *   post:
  *     tags: [任务]
  *     summary: 下发已注册的手机可信脚本
- *     description: preemptRunning 会强制停止同级或更低优先级任务。TikTok、安装、下载、更新和网络切换可能已经产生不可回滚副作用。
+ *     description: preemptRunning 会强制停止同级或更低优先级任务。TikTok、安装、下载、更新和网络切换可能已经产生不可回滚副作用。iph-order.preflight 仅接受空 params，需在目标手机显式启用；只枚举 iPhone，不操作界面。
  *     requestBody:
  *       required: true
  *       content:
@@ -85,6 +86,12 @@ export async function createTask(c: Context) {
         400,
       );
     }
+    if (body.scriptId === "iph-order.preflight" && body.params !== undefined && (
+      body.params === null || typeof body.params !== "object" ||
+      Array.isArray(body.params) || Object.keys(body.params).length !== 0
+    )) {
+      return c.json({ ok: false, message: "iph-order.preflight accepts only an empty params object", data: {} }, 400);
+    }
     if (
       body.priority !== undefined &&
       body.priority !== "LOW" &&
@@ -113,7 +120,7 @@ export async function createTask(c: Context) {
         400,
       );
     }
-    const timeout = Number.parseInt(String(body.timeout || "120"), 10);
+    const timeout = Number.parseInt(String(body.timeout || (body.scriptId === "iph-order.preflight" ? "30" : "120")), 10);
     const task = await autojsService.dispatchTask(
       body.scriptId,
       body.params || {},

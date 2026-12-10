@@ -86,6 +86,7 @@ import { AndroidNetworkChangeMonitor } from "./network-change-monitor.js";
 import type { NetworkRoutingStatus } from "./network-routing.js";
 import { createHttpReportError } from "./report-error.js";
 import { PhoneHealthReporter } from "./phone-health.js";
+import { runIphOrderPreflight } from "./iph-order-preflight.js";
 
 const currentFile = fileURLToPath(import.meta.url);
 const sourceDirectory = path.dirname(currentFile);
@@ -405,7 +406,9 @@ function presence(status: "ONLINE" | "OFFLINE"): DevicePresencePayload {
 const deviceInfoPromise: Promise<DeviceInfoPayload> = collectDeviceInfo(
   deviceId,
   clientVersion,
-  listRegisteredScripts().map(({ scriptId, version }) => ({
+  listRegisteredScripts().filter(({ scriptId }) =>
+    config.security.allowedScriptIds.includes(scriptId),
+  ).map(({ scriptId, version }) => ({
     scriptId,
     version,
   })),
@@ -1668,6 +1671,26 @@ async function executeTask(
       "NETWORK_ROUTING_ACTIVE",
       "Disable persistent network routing before using device.network.switch",
     );
+    return;
+  }
+
+  if (request.scriptId === "iph-order.preflight") {
+    const startedAt = Date.now();
+    try {
+      const result = await runIphOrderPreflight(Math.min(
+        remainingTaskMs,
+        definition.maxTimeoutMs,
+        config.tasks.maxTimeoutMs,
+        request.expiresAt - Date.now(),
+      ));
+      publishTaskResult(request, startedAt, result.status, result.code, result.message, result.data);
+    } catch {
+      publishTaskResult(request, startedAt, "FAILURE", "IPH_PREFLIGHT_FAILED", "iPhone preflight failed");
+    } finally {
+      queuedTaskIds.delete(request.taskId);
+      clearTaskStarting(request.taskId);
+      setTimeout(processNextTask, 100);
+    }
     return;
   }
 

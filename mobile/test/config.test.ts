@@ -84,6 +84,9 @@ try {
     outboxLimit: 1440,
   });
   assert.equal(loaded.tasks.queueLimit, 256);
+  assert.equal(allowed.includes("iph-order.preflight"), false);
+  fs.writeFileSync(configPath, JSON.stringify({ security: { allowedScriptIds: ["iph-order.preflight"] } }));
+  assert.equal(loadConfig().config.security.allowedScriptIds.includes("iph-order.preflight"), true);
   for (const [input, expected] of [
     [{ required: true, timeoutSeconds: 180 }, { required: true, timeoutSeconds: 180 }],
     [{ required: "true", timeoutSeconds: 999 }, { required: false, timeoutSeconds: 180 }],

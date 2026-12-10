@@ -22,6 +22,7 @@ interface ApiEnvelope<T> {
 
 /** PC 允许请求的手机可信脚本标识。 */
 export type TrustedScriptId =
+  | "iph-order.preflight"
   | "device.apps.list"
   | "app.install"
   | "app.version.check"
