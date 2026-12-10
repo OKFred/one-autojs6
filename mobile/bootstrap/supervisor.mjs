@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const SUPERVISOR_VERSION = "1.0.1";
+const SUPERVISOR_VERSION = "1.0.2";
 const HEALTH_TIMEOUT_MS = 90_000;
 const RESTART_DELAY_MS = 5_000;
 const rootDirectory = path.resolve(
@@ -22,6 +22,139 @@ const nodeExecutable =
   configuredNodeExecutable && fs.existsSync(configuredNodeExecutable)
     ? configuredNodeExecutable
     : process.execPath;
+
+const STARTUP_LOG_LIMIT = 1024 * 1024;
+const SAFE_ERROR_NAMES = new Set([
+  "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError",
+  "URIError", "EvalError", "AggregateError",
+]);
+const SAFE_ERROR_CODES = new Set([
+  "EACCES", "EPERM", "ENOENT", "ENOSPC", "ENOMEM", "EADDRINUSE",
+  "ECONNREFUSED", "ETIMEDOUT", "EMFILE", "ENFILE", "ERR_MODULE_NOT_FOUND",
+  "ERR_REQUIRE_ESM", "ERR_INVALID_ARG_TYPE", "ERR_INVALID_URL",
+]);
+
+/**
+ * Store bounded diagnostic metadata; never accept an arbitrary message/body.
+ * @param {string} deploymentRoot Private deployment directory.
+ * @param {object} descriptor Trusted deployment metadata.
+ * @returns {(event: string, details?: object) => void} Best-effort private logger.
+ */
+export function createStartupLogger(deploymentRoot, descriptor = {}) {
+  const directory = path.join(deploymentRoot, "logs", "supervisor");
+  const filePath = path.join(directory, "startup.jsonl");
+  const events = new Set([
+    "SPAWN", "SPAWNED", "SPAWN_ERROR", "EXIT", "STDERR_ERROR", "STDERR_FRAME",
+    "STDERR_SUMMARY", "READY", "READY_TIMEOUT", "EXIT_BEFORE_READY",
+    "ROLLBACK", "SUPERVISOR_FATAL",
+  ]);
+  return (event, details = {}) => {
+    if (!events.has(event)) return;
+    const record = { timestamp: new Date().toISOString(), event };
+    if (/^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(descriptor.releaseVersion || ""))
+      record.releaseVersion = descriptor.releaseVersion;
+    if (/^[0-9a-f-]{36}$/i.test(descriptor.deploymentId || ""))
+      record.deploymentId = descriptor.deploymentId;
+    if (Number.isInteger(details.exitCode)) record.exitCode = details.exitCode;
+    if (["SIGTERM", "SIGKILL", "SIGABRT", "SIGSEGV", "SIGINT"].includes(details.signal))
+      record.signal = details.signal;
+    if (SAFE_ERROR_NAMES.has(details.errorName)) record.errorName = details.errorName;
+    if (SAFE_ERROR_CODES.has(details.errorCode)) record.errorCode = details.errorCode;
+    if (Number.isSafeInteger(details.discardedLines) && details.discardedLines >= 0)
+      record.discardedLines = details.discardedLines;
+    if (/^(?:dist|bootstrap)\/[a-zA-Z0-9_./-]+\.(?:mjs|js)$/.test(details.file || "") &&
+        !details.file.split("/").includes("..") &&
+        Number.isSafeInteger(details.line) && details.line > 0 &&
+        Number.isSafeInteger(details.column) && details.column >= 0) {
+      record.file = details.file;
+      record.line = details.line;
+      record.column = details.column;
+    }
+    try {
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      if (fs.lstatSync(directory).isSymbolicLink()) return;
+      if (fs.existsSync(filePath)) {
+        const stat = fs.lstatSync(filePath);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return;
+        if (stat.size >= STARTUP_LOG_LIMIT) fs.renameSync(filePath, `${filePath}.1`);
+      }
+      const fd = fs.openSync(filePath,
+        fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT |
+          (fs.constants.O_NOFOLLOW || 0), 0o600);
+      try {
+        fs.fchmodSync(fd, 0o600);
+        fs.writeSync(fd, `${JSON.stringify(record)}\n`);
+      } finally { fs.closeSync(fd); }
+    } catch {
+      // Logging must not disable startup or rollback; never print the raw error.
+    }
+  };
+}
+
+/**
+ * Consume stderr without persisting its text, source excerpts, URLs or secrets.
+ * @param {string} releaseDirectory Immutable release directory.
+ * @param {(event: string, details?: object) => void} log Structured logger.
+ * @returns {{write: (chunk: Buffer|string) => void, end: () => void}} Bounded parser.
+ */
+export function createStartupStderrParser(releaseDirectory, log) {
+  let buffer = "";
+  let dropping = false;
+  let discardedLines = 0;
+  let frameCount = 0;
+  const prefix = path.resolve(releaseDirectory).replaceAll("\\", "/") + "/";
+  let sourceFiles = new Set();
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(releaseDirectory, "release-manifest.json"), "utf8"));
+    sourceFiles = new Set(Object.keys(manifest.files || {}).filter((file) =>
+      /^dist\/[a-zA-Z0-9_./-]+\.js$/.test(file) && !file.split("/").includes("..")));
+  } catch {
+    // Without a trusted manifest retain error types only, never arbitrary paths.
+  }
+  /** @param {string} line One bounded stderr line. @returns {void} */
+  function consume(line) {
+    const error = /^(Error|TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError)(?: \[([A-Z_]+)\])?:/.exec(line);
+    if (error) {
+      log("STDERR_ERROR", { errorName: error[1], errorCode: error[2] });
+      frameCount = 0;
+      return;
+    }
+    const normalized = line.replaceAll("\\", "/");
+    const start = normalized.indexOf(prefix);
+    if (start >= 0 && frameCount < 16) {
+      const match = /^(dist\/[a-zA-Z0-9_./-]+\.js):(\d+)(?::(\d+))?\)?$/.exec(normalized.slice(start + prefix.length));
+      if (match && sourceFiles.has(match[1])) {
+        log("STDERR_FRAME", { file: match[1], line: Number(match[2]), column: Number(match[3] || 0) });
+        frameCount += 1;
+        return;
+      }
+    }
+    discardedLines += 1;
+  }
+  return {
+    /** @param {Buffer|string} chunk Untrusted stderr bytes. @returns {void} */
+    write(chunk) {
+      for (const part of String(chunk).split(/(?<=\n)/)) {
+        const complete = part.endsWith("\n");
+        if (!dropping && buffer.length + part.length <= 4096) buffer += part;
+        else { buffer = ""; dropping = true; }
+        if (complete) {
+          if (dropping) discardedLines += 1;
+          else consume(buffer.trimEnd());
+          buffer = "";
+          dropping = false;
+        }
+      }
+    },
+    /** @returns {void} Flush only structural metadata at stream close. */
+    end() {
+      if (dropping) discardedLines += 1;
+      else if (buffer) consume(buffer);
+      buffer = "";
+      log("STDERR_SUMMARY", { discardedLines });
+    },
+  };
+}
 
 /** 等待固定时长。 */
 function delay(milliseconds) {
@@ -172,17 +305,44 @@ function spawnClient(descriptor, readyFile = "") {
   ) {
     throw new Error("Release entrypoint escapes release directory");
   }
-  return spawn(nodeExecutable, [entrypoint], {
+  const log = createStartupLogger(rootDirectory, descriptor);
+  log("SPAWN");
+  const child = spawn(nodeExecutable, [entrypoint], {
     cwd: descriptor.releaseDirectory,
     env: childEnvironment(descriptor, readyFile),
-    stdio: "inherit",
+    stdio: ["ignore", "ignore", "pipe"],
   });
+  observeClientStartup(child, descriptor.releaseDirectory, log);
+  return child;
+}
+
+/**
+ * Attach failure handlers before touching pipes that may be absent after spawn failure.
+ * @param {import('node:child_process').ChildProcess} child Spawn result.
+ * @param {string} releaseDirectory Immutable source root.
+ * @param {(event: string, details?: object) => void} log Structured logger.
+ * @returns {void} Records metadata only.
+ */
+export function observeClientStartup(child, releaseDirectory, log) {
+  child.once("spawn", () => log("SPAWNED"));
+  child.once("error", (error) => {
+    child.startupError = true;
+    log("SPAWN_ERROR", { errorName: error.name, errorCode: error.code });
+  });
+  child.once("exit", (exitCode, signal) => log("EXIT", { exitCode, signal }));
+  const parser = createStartupStderrParser(releaseDirectory, log);
+  child.stderr?.on("data", parser.write);
+  child.stderr?.once("end", parser.end);
 }
 
 /** 等待子进程退出。 */
 function waitForExit(child) {
+  if (child.startupError) return Promise.resolve({ code: 1, signal: null });
+  if (child.exitCode !== null || child.signalCode !== null)
+    return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
   return new Promise((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
+    child.once("error", () => resolve({ code: 1, signal: null }));
   });
 }
 
@@ -190,11 +350,28 @@ function waitForExit(child) {
 async function verifyClient(child, readyFile) {
   const deadline = Date.now() + HEALTH_TIMEOUT_MS;
   while (Date.now() < deadline) {
+    if (child.startupError || child.exitCode !== null || child.signalCode !== null) return false;
     if (fs.existsSync(readyFile)) return true;
-    if (child.exitCode !== null || child.signalCode !== null) return false;
     await delay(250);
   }
   return false;
+}
+
+/**
+ * Never restore the previous client while the candidate is still running.
+ * @param {import('node:child_process').ChildProcess|undefined} child Candidate process.
+ * @returns {Promise<void>} Resolves only after confirmed exit or failed spawn.
+ */
+export async function stopCandidate(child) {
+  if (!child || child.startupError || child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  await Promise.race([waitForExit(child), delay(5_000)]);
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGKILL");
+    await Promise.race([waitForExit(child), delay(5_000)]);
+  }
+  if (child.exitCode === null && child.signalCode === null)
+    throw new Error("Candidate did not stop; refusing concurrent clients");
 }
 
 /** 保存供恢复后客户端上报的 supervisor 结果。 */
@@ -257,15 +434,24 @@ async function activatePending(previous) {
   writeJson(previousPath, previous);
   switchCurrentLink(pending.releaseDirectory);
   writeJson(activePath, pending);
-  const child = spawnClient(pending, readyFile);
-  if (await verifyClient(child, readyFile)) {
+  const log = createStartupLogger(rootDirectory, pending);
+  let child;
+  let healthy = false;
+  try {
+    child = spawnClient(pending, readyFile);
+    healthy = await verifyClient(child, readyFile);
+  } catch (error) {
+    log("SPAWN_ERROR", { errorName: error.name, errorCode: error.code });
+  }
+  if (healthy) {
+    log("READY");
     fs.rmSync(pendingPath, { force: true });
     pruneReleases(pending, previous);
     return { descriptor: pending, child, healthy: true };
   }
-  if (child.exitCode === null && child.signalCode === null)
-    child.kill("SIGTERM");
-  await Promise.race([waitForExit(child), delay(5_000)]);
+  log(!child || child.startupError || child.exitCode !== null || child.signalCode !== null
+    ? "EXIT_BEFORE_READY" : "READY_TIMEOUT");
+  await stopCandidate(child);
   switchCurrentLink(previous.releaseDirectory);
   writeJson(activePath, previous);
   fs.rmSync(pendingPath, { force: true });
@@ -275,6 +461,7 @@ async function activatePending(previous) {
     "HEALTH_CHECK_FAILED",
     "New client did not become ready within 90 seconds; previous deployment restored",
   );
+  log("ROLLBACK");
   return { descriptor: previous, child: spawnClient(previous), healthy: false };
 }
 
@@ -307,7 +494,9 @@ const entrypoint = process.argv[1]
   : "";
 if (entrypoint === import.meta.url) {
   main().catch((error) => {
-    console.error("[SUPERVISOR] Fatal error", error);
+    createStartupLogger(rootDirectory)("SUPERVISOR_FATAL", {
+      errorName: error.name, errorCode: error.code,
+    });
     process.exitCode = 1;
   });
 }
