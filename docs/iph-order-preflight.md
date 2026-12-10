@@ -111,7 +111,7 @@ Termux shell 启动器为 `iph-order/iph-order`。尚未在 Pixel 运行，也�
 - SSH/ADB 都不可用且上述本地条件不满足时，现有白名单不能凭空获得远程 shell。
   不绕过白名单；由现场协助或恢复已有受控连接后处理。
 
-## 发布记录：2026-12-10
+## 首次发布与门禁检查：2026-12-10
 
 - 代码提交 `155b97c` 已推送 `master`，不可变标签 `v2.1.31` 指向此提交。
 - [发布流水线](https://github.com/OKFred/one-autojs6/actions/runs/48518689795) 成功：
@@ -129,3 +129,28 @@ Termux shell 启动器为 `iph-order/iph-order`。尚未在 Pixel 运行，也�
   再继续 GRACEFUL 激活和真机预检。不开放任意 shell、不猜测旧配置、不伪造部署成功记录。
 - 还需在受控任务入口确认新脚本 ID 的支持；本轮没有修改 `node_server`，
   没有传递业务凭据、执行外卖包或操作 iPhone。
+
+## 后续浏览器部署与自动回滚：2026-12-10
+
+- 找回历史配置归档，按当时导出格式计算的摘要与 r14 导出记录一致。
+  用户明确允许以该完整历史配置覆盖；这不等于已重新读取手机当前配置正文。
+- 在完整保留历史配置字段、原有 10 项脚本和 TikTok 发布确认门禁的基础上，
+  仅新增 `iph-order.preflight` 白名单。通过浏览器保存为 `development / r3`，
+  对后台返回的完整配置逐字段校验一致；设备本地密钥和状态目录未覆盖。
+- 部署前收到目标手机实时、非 retained 的空队列快照，并确认在线。
+  通过管理后台创建 GRACEFUL 部署
+  `831a19d1-6e91-41e7-9e30-0116bcbd2a57`，目标为 `v2.1.31 / development / r3`。
+- 手机依次回传 STAGING、DRAINING、ACTIVATING；新版未通过启动健康门禁，
+  supervisor 自动回滚。MQTT 与迁移后的生产后台均确认
+  `ROLLED_BACK / HEALTH_CHECK_FAILED`，不能将这次升级标记为成功。
+- 回滚后实时 info 确认为 `v2.1.30 / development / r14`，原发布摘要仍为
+  `9e141cdc742a73f9fe20e6f916f38570a20523aa87d09e0fcbf4a8671931687f`，
+  原 10 项可信脚本完整，客户端会话已更新并恢复心跳。
+- 经现有 PC 独立兼容接口执行只读 `app.version.check`：任务
+  `46d85ab2-9fda-478e-85ec-78d885661873` 得到 `SUCCESS / OK`，AutoJS6 为 `6.7.0`。
+  此次检查核验了 MQTT 下发、AutoJS 执行和结果匹配；未创建 One Gate 任务记录，
+  不把独立模式结果误称为生产任务表落库。
+- 新版失败根因尚未确定。回滚后管理连接也出现短暂重连，现有固定运维白名单
+  没有读取 supervisor 启动日志的能力，ADB 当前也没有已连接设备。
+  在取得受控启动日志或恢复既有设备维护连接前，不盲目重试、不放宽健康门禁，
+  不新增任意 shell。`iph-order.preflight` 尚未真机执行；没有运行外卖包或操作 iPhone。
