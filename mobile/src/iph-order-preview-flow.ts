@@ -17,6 +17,7 @@ const NEVER = /支付|付款|提交|下单|购买|抢购|清空|删除|收货地
 const CHOICE = /未选(?:必选品|规格|口味)|(?:规格|口味|必选).{0,12}(?:未选|待选|未完成|0\s*\/\s*[1-9])|(?:请|还需).{0,8}(?:选择|选购).{0,12}(?:规格|口味|必选)/;
 const ALIPAY = "com.alipay.iphoneclient";
 const ID = /^(?:[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{40})$/i;
+const STARTUP_READS = 4;
 
 /** @param value MQTT parameters. @returns Exact, bounded inputs or null. */
 export function parseIphPreviewParams(value: unknown): IphPreviewParams | null {
@@ -55,7 +56,10 @@ function phase(s: Screen): Phase {
   if (s.elements.some(e => e.role === "button" && CHECKOUT_ACTION.test(text(e))) || ls.some(l => /^(?:立即支付|提交订单)$/.test(l))) return "checkout";
   if (ls.includes("点餐") && ls.includes("商家")) return "shop";
   if ((ls.includes("首页推荐") && ls.includes("天天红包")) || ls.some(l => /美食外卖|超市便利/.test(l))) return "mall";
-  if (ls.some(l => /首頁|首页/.test(l)) && ls.some(l => /搜索框/.test(l))) return "home";
+  const homeMarker = ls.some(l => /^(?:支付宝|支付寶)?(?:首頁|首页)(?:$|[，,\s])/.test(l));
+  const searchMarker = ls.some(l => /^(?:搜索|搜尋)|搜索框|搜尋框/.test(l));
+  const homeTabs = ls.includes("我的") && (ls.includes("消息") || ls.includes("訊息"));
+  if (homeMarker && (searchMarker || homeTabs)) return "home";
   return "unknown";
 }
 
@@ -88,6 +92,11 @@ function unique<T>(rows: T[]): T | null { return rows.length === 1 ? rows[0] : n
 function validTarget(e: Element): boolean {
   const f = e.frame;
   return e.enabled !== false && /^(?:[A-Za-z0-9_.:-]{1,100})$/.test(String(e.id)) && Boolean(f && [f.x, f.y, f.w, f.h].every(Number.isFinite) && f.x >= 0 && f.y >= 0 && f.w > 0 && f.h > 0 && f.x + f.w / 2 < 430 && f.y + f.h / 2 < 932) && !NEVER.test(`${text(e)} ${e.value || ""}`);
+}
+
+/** @param s Confirmed Alipay home screen. @returns The single safe Flash Purchase entry, if present. */
+function flashEntry(s: Screen): Element | null {
+  return unique(s.elements.filter(e => /^(?:闪购极速版|閃購極速版)$/.test(text(e)) && validTarget(e)));
 }
 
 /** @param shop Shop keyword. @returns A selector restricted to one visible merchant card. */
@@ -179,6 +188,23 @@ export async function previewIphCheckout(params: IphPreviewParams, cli: Call, pa
     }
     throw new IphPreviewError("IPH_PREVIEW_STAGE_UNCONFIRMED");
   };
+  /** @param first Initial read after launch or at task start. @returns A fresh, bounded startup observation. */
+  const waitForEntry = async (first: Screen): Promise<Screen> => {
+    let screen = first;
+    for (let i = 0; i < STARTUP_READS; i++) {
+      const stage = phase(screen);
+      requireObserved(stage !== "checkout", "IPH_PREVIEW_ALREADY_AT_CHECKOUT");
+      if (isAlipay(screen)) {
+        requireObserved(stage !== "shop", "IPH_PREVIEW_START_STATE");
+        if (stage === "mall" || (stage === "home" && flashEntry(screen))) return screen;
+      }
+      if (i + 1 < STARTUP_READS) {
+        await pause(900);
+        screen = await read();
+      }
+    }
+    return screen;
+  };
   const tap = async (old: Screen, stage: Phase, select: (s: Screen) => Element | null, before?: (s: Screen) => void) => {
     const fresh = await read();
     requireObserved(isAlipay(old) && isAlipay(fresh) && app(old) === app(fresh) && old.apps?.[0]?.pid === fresh.apps?.[0]?.pid && phase(old) === stage && phase(fresh) === stage && stage !== "checkout", "IPH_PREVIEW_STALE_SCREEN");
@@ -205,10 +231,17 @@ export async function previewIphCheckout(params: IphPreviewParams, cli: Call, pa
   };
   let s = await read();
   requireObserved(phase(s) !== "checkout", "IPH_PREVIEW_ALREADY_AT_CHECKOUT");
-  if (!isAlipay(s)) { await action(["launch", ALIPAY]); s = await waitFor("home"); }
+  if (!isAlipay(s)) { await action(["launch", ALIPAY]); s = await read(); }
+  s = await waitForEntry(s);
+  requireObserved(isAlipay(s), "IPH_PREVIEW_START_STATE");
+  if (phase(s) === "home" && !flashEntry(s)) {
+    await action(["launch", ALIPAY, "--restart"]);
+    s = await waitForEntry(await read());
+    requireObserved(isAlipay(s), "IPH_PREVIEW_START_STATE");
+    requireObserved(phase(s) === "mall" || (phase(s) === "home" && flashEntry(s)), "IPH_PREVIEW_ENTRY_NOT_FOUND");
+  }
   if (phase(s) === "home") {
-    const entry = (x: Screen) => unique(x.elements.filter(e => /^(?:闪购极速版|閃購極速版)$/.test(text(e)) && validTarget(e)));
-    await tap(s, "home", entry);
+    await tap(s, "home", flashEntry);
     s = await waitFor("mall");
   }
   requireObserved(phase(s) === "mall", "IPH_PREVIEW_START_STATE");

@@ -47,9 +47,38 @@ async function assertStopped(screens: ReturnType<typeof read>[], expected: strin
 }
 await assertStopped([checkout], "IPH_PREVIEW_ALREADY_AT_CHECKOUT", 0);
 await assertStopped([home,checkout], "IPH_PREVIEW_STALE_SCREEN", 0);
+await assertStopped([shop(0)], "IPH_PREVIEW_START_STATE", 0);
 await assertStopped([mall,mall,shop(1)], "IPH_PREVIEW_CART_NOT_PROVEN_EMPTY", 1);
 await assertStopped([mall,mall,read(shop(0).elements.filter(e => e.id !== "count"))], "IPH_PREVIEW_CART_NOT_PROVEN_EMPTY", 1);
 const switched = read(shop(0).elements.map(e => e.id === "lamb-add" ? { ...e, label: "立即支付" } : e));
 await assertStopped([mall,mall,shop(0),switched], "IPH_PREVIEW_STALE_SCREEN", 1);
 await assert.rejects(previewIphCheckout(params, async () => ({ ok: true, devices: [{ ready: true, udid },{ ready: true, udid }] }), noDelay), /IPH_PREVIEW_ONE_READY_REQUIRED/);
+
+const withoutEntry = read([item("home", "首頁"), item("my", "我的"), item("messages", "消息"), item("search", "點兩下開始搜尋")]);
+const knownNonAlipay = { ...home, apps: [{ name: "SpringBoard", pid: 4321 }], elements: [] };
+const flowAfterEntry = [home, home, mall, mall, shop(0), shop(0), shop(1), shop(1), shop(2), shop(2), checkout];
+const beforeRestart = Array.from({ length: 4 }, () => withoutEntry);
+const restarted: string[][] = [];
+assert.equal((await previewIphCheckout(params, fake([knownNonAlipay, ...beforeRestart, ...flowAfterEntry], restarted), noDelay)).checkoutReached, true);
+assert.deepEqual(restarted, [["launch", "com.alipay.iphoneclient"], ["launch", "com.alipay.iphoneclient", "--restart"], ...actions]);
+
+const stillMissing: string[][] = [];
+await assert.rejects(previewIphCheckout(params, fake([...beforeRestart, ...beforeRestart], stillMissing), noDelay), /IPH_PREVIEW_ENTRY_NOT_FOUND/);
+assert.deepEqual(stillMissing, [["launch", "com.alipay.iphoneclient", "--restart"]]);
+const insufficientTabs = read(withoutEntry.elements.filter(e => e.id !== "messages"));
+await assertStopped(Array.from({ length: 4 }, () => insufficientTabs), "IPH_PREVIEW_START_STATE", 0);
+
+const slowEntry: string[][] = [];
+assert.equal((await previewIphCheckout(params, fake([withoutEntry, ...flowAfterEntry], slowEntry), noDelay)).checkoutReached, true);
+assert.deepEqual(slowEntry, actions);
+await assertStopped([withoutEntry, checkout], "IPH_PREVIEW_ALREADY_AT_CHECKOUT", 0);
+await assertStopped([withoutEntry, shop(0)], "IPH_PREVIEW_START_STATE", 0);
+
+const uncertainRestart: string[][] = [];
+const startupFixture = fake(beforeRestart.slice(), uncertainRestart);
+await assert.rejects(previewIphCheckout(params, async (args) => {
+  const result = await startupFixture(args);
+  return args.includes("--restart") ? { ok: false, outcome: "unknown" } : result;
+}, noDelay), /IPH_PREVIEW_ACTION_UNCERTAIN/);
+assert.deepEqual(uncertainRestart, [["launch", "com.alipay.iphoneclient", "--restart"]]);
 console.log("iPhone checkout-only preview fixture tests passed");
