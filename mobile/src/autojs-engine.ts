@@ -1,8 +1,14 @@
-/** AutoJS6 定向停止脚本写回的最小结果。 */
-export interface AutoJsEngineStopResult {
-  stopped: boolean;
-  matchedEngines: number;
-}
+import {
+  parseAutoJsEngineStopResult,
+  type AutoJsEnginePort,
+  type AutoJsEngineStopResult,
+} from "@this-time-tech/rpa-mobile-android";
+
+export {
+  parseAutoJsEngineStopResult,
+  type AutoJsEnginePort,
+  type AutoJsEngineStopResult,
+};
 
 /**
  * 构造只停止指定脚本源文件的 AutoJS6 控制脚本。
@@ -53,23 +59,4 @@ try {
 }
 exit();
 `;
-}
-
-/** 解析 AutoJS6 定向停止结果，忽略脚本附加的非协议字段。 */
-export function parseAutoJsEngineStopResult(
-  content: string,
-): AutoJsEngineStopResult {
-  const parsed: unknown = JSON.parse(content);
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    typeof (parsed as { stopped?: unknown }).stopped !== "boolean" ||
-    !Number.isInteger((parsed as { matchedEngines?: unknown }).matchedEngines)
-  ) {
-    throw new Error("INVALID_ENGINE_STOP_RESULT");
-  }
-  return {
-    stopped: (parsed as { stopped: boolean }).stopped,
-    matchedEngines: (parsed as { matchedEngines: number }).matchedEngines,
-  };
 }

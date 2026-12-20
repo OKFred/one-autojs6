@@ -2,18 +2,31 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-/** 固定支持的 AdbKeyboard Android 包名。 */
-export const ADB_KEYBOARD_PACKAGE = "com.github.uiautomator";
+import {
+  ADB_KEYBOARD_COMPONENT,
+  ADB_KEYBOARD_PACKAGE,
+  buildAdbKeyboardEnableCommands,
+  buildAdbKeyboardRestoreCommands,
+  buildAdbKeyboardTextBroadcastCommand,
+  isSafeImeComponentName,
+  posixSingleQuote,
+} from "@this-time-tech/rpa-mobile-android";
+
+export {
+  ADB_KEYBOARD_COMPONENT,
+  ADB_KEYBOARD_PACKAGE,
+  buildAdbKeyboardEnableCommands,
+  buildAdbKeyboardRestoreCommands,
+  buildAdbKeyboardTextBroadcastCommand,
+  isSafeImeComponentName,
+  posixSingleQuote,
+};
 
 /** 固定支持的 AdbKeyboard 版本。 */
 export const ADB_KEYBOARD_VERSION = "2.4.0";
 
 /** 固定支持的 AdbKeyboard versionCode。 */
 export const ADB_KEYBOARD_VERSION_CODE = "2004001";
-
-/** 固定支持的 AdbKeyboard 输入法组件。 */
-export const ADB_KEYBOARD_COMPONENT =
-  "com.github.uiautomator/.AdbKeyboard";
 
 /** AdbKeyboard 本机可信配置。 */
 export interface AdbKeyboardConfig {
@@ -39,11 +52,6 @@ export interface AdbKeyboardRecoveryOptions {
   attempts?: number;
   initialDelayMs?: number;
   maximumDelayMs?: number;
-}
-
-/** 为本地已验证值添加 POSIX shell 单引号。 */
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
 /** 使用 su 执行本模块固定构造的 Android 命令并返回标准输出。 */
@@ -80,13 +88,6 @@ function isRecoveryState(value: unknown): value is AdbKeyboardRecoveryState {
     typeof state.packageWasEnabled === "boolean" &&
     typeof state.imeWasEnabled === "boolean" &&
     typeof state.activatedAt === "number"
-  );
-}
-
-/** 判断输入法组件字符串是否可安全传给固定 root 命令。 */
-function isSafeImeComponent(value: string): boolean {
-  return /^[A-Za-z0-9._]+\/(?:\.[A-Za-z0-9._]+|[A-Za-z0-9._]+)$/.test(
-    value,
   );
 }
 
@@ -129,19 +130,12 @@ function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-/** 管理 TikTok 发布期间 AdbKeyboard 的校验、启用与崩溃恢复。 */
+/** 管理 TikTok 发布期间 AdbKeyboard 的校验、启用与崩溃恢复（底层命令构建委托 `@this-time-tech/rpa-mobile-android`）。 */
 export class AdbKeyboardManager {
   readonly recoveryPath: string;
   private readonly config: AdbKeyboardConfig;
   private readonly execute: RootCommandExecutor;
 
-  /**
-   * 创建 AdbKeyboard 生命周期管理器。
-   *
-   * @param config 本机可信配置。
-   * @param stateDirectory Mobile 私有状态目录。
-   * @param executor 可选 root 命令执行器。
-   */
   constructor(
     config: AdbKeyboardConfig,
     stateDirectory: string,
@@ -159,30 +153,14 @@ export class AdbKeyboardManager {
     this.execute = executor;
   }
 
-  /**
-   * 返回配置是否要求 TikTok publish 使用 AdbKeyboard。
-   *
-   * @returns 是否启用。
-   */
   isEnabled(): boolean {
     return this.config.enabled;
   }
 
-  /**
-   * 返回是否存在尚未完成的崩溃恢复状态。
-   *
-   * @returns 是否存在恢复文件。
-   */
   hasPendingRecovery(): boolean {
     return fs.existsSync(this.recoveryPath);
   }
 
-  /**
-   * 启动时恢复上次崩溃遗留的输入法状态。
-   *
-   * @param options 有限重试与退避配置。
-   * @returns 是否执行了恢复。
-   */
   async recoverOnStartup(
     options: AdbKeyboardRecoveryOptions = {},
   ): Promise<boolean> {
@@ -206,12 +184,6 @@ export class AdbKeyboardManager {
     throw lastError;
   }
 
-  /**
-   * 校验固定 AdbKeyboard，并为单次 TikTok publish 临时切换输入法。
-   *
-   * @param taskId 本机已校验的任务 ID，仅用于恢复审计。
-   * @returns 是否实际启用了 AdbKeyboard。
-   */
   async activateForPublish(taskId: string): Promise<boolean> {
     if (!this.config.enabled) return false;
     if (!/^[A-Za-z0-9_-]{8,100}$/.test(taskId)) {
@@ -256,7 +228,7 @@ export class AdbKeyboardManager {
     }
 
     const hashOutput = await this.execute(
-      `sha256sum ${shellQuote(apkPath)}`,
+      `sha256sum ${posixSingleQuote(apkPath)}`,
     );
     const installedHash = hashOutput.trim().match(/^([a-fA-F0-9]{64})\s/)?.[1];
     if (!installedHash || installedHash.toLowerCase() !== this.config.apkSha256) {
@@ -270,7 +242,7 @@ export class AdbKeyboardManager {
       previousDefaultOutput && previousDefaultOutput !== "null"
         ? previousDefaultOutput
         : null;
-    if (previousDefaultIme && !isSafeImeComponent(previousDefaultIme)) {
+    if (previousDefaultIme && !isSafeImeComponentName(previousDefaultIme)) {
       throw new Error("ADB_KEYBOARD_UNSAFE_PREVIOUS_IME");
     }
     const disabledPackages = await this.execute(
@@ -298,8 +270,9 @@ export class AdbKeyboardManager {
       activatedAt: Date.now(),
     };
     atomicWriteJson(this.recoveryPath, state);
+    const [enablePkgCmd, enableImeCmd, setImeCmd] = buildAdbKeyboardEnableCommands();
     try {
-      await this.execute(`pm enable --user 0 ${ADB_KEYBOARD_PACKAGE}`);
+      await this.execute(enablePkgCmd);
       let componentVisible = false;
       for (let attempt = 1; attempt <= 10; attempt += 1) {
         const availableImes = await this.execute("ime list -a");
@@ -312,8 +285,8 @@ export class AdbKeyboardManager {
       if (!componentVisible) {
         throw new Error("ADB_KEYBOARD_IME_COMPONENT_UNAVAILABLE");
       }
-      await this.execute(`ime enable --user 0 ${ADB_KEYBOARD_COMPONENT}`);
-      await this.execute(`ime set --user 0 ${ADB_KEYBOARD_COMPONENT}`);
+      await this.execute(enableImeCmd);
+      await this.execute(setImeCmd);
       const activeIme = (
         await this.execute("settings get secure default_input_method")
       ).trim();
@@ -334,11 +307,6 @@ export class AdbKeyboardManager {
     }
   }
 
-  /**
-   * 按私有恢复文件还原默认输入法、IME 启用状态和包启用状态。
-   *
-   * @returns 是否执行了恢复。
-   */
   async restore(): Promise<boolean> {
     if (!fs.existsSync(this.recoveryPath)) return false;
     let value: unknown;
@@ -352,19 +320,17 @@ export class AdbKeyboardManager {
     }
     const state = value;
     if (state.previousDefaultIme) {
-      if (!isSafeImeComponent(state.previousDefaultIme)) {
-        throw new Error("ADB_KEYBOARD_UNSAFE_PREVIOUS_IME");
+      for (const cmd of buildAdbKeyboardRestoreCommands(state.previousDefaultIme)) {
+        await this.execute(cmd);
       }
-      await this.execute(
-        `ime enable --user 0 ${shellQuote(state.previousDefaultIme)}`,
-      );
-      await this.execute(`ime set --user 0 ${shellQuote(state.previousDefaultIme)}`);
     }
     if (!state.imeWasEnabled) {
       await this.execute(`ime disable --user 0 ${ADB_KEYBOARD_COMPONENT}`);
     }
     if (!state.previousDefaultIme) {
-      await this.execute("ime reset --user 0");
+      for (const cmd of buildAdbKeyboardRestoreCommands(null)) {
+        await this.execute(cmd);
+      }
     }
     if (!state.packageWasEnabled) {
       await this.execute(`pm disable-user --user 0 ${ADB_KEYBOARD_PACKAGE}`);

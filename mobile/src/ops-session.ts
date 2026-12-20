@@ -2,6 +2,7 @@ import WebSocket, { type RawData } from "ws";
 
 import { DeviceOpsExecutor } from "./ops-executor.js";
 import {
+  AUTOJS6_OPS_SUBPROTOCOL,
   DeviceOpsFailure,
   OPS_MAX_FRAME_BYTES,
   OPS_PROTOCOL_VERSION,
@@ -405,7 +406,7 @@ export class DeviceOpsSessionManager {
   /** Establish the device-initiated WSS connection. */
   private connect(session: ActiveSession): void {
     if (session.closed || session.command.expiresAt <= this.now()) return;
-    const socket = new WebSocket(session.command.wsUrl, ["autojs6-ops-v1"], {
+    const socket = new WebSocket(session.command.wsUrl, [AUTOJS6_OPS_SUBPROTOCOL], {
       headers: { Authorization: `Device ${this.options.reportToken}` },
       maxPayload: OPS_MAX_FRAME_BYTES,
       handshakeTimeout: 15_000,

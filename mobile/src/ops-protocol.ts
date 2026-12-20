@@ -1,50 +1,56 @@
+import {
+  ALLOWED_MOBILE_OPS_OPERATIONS,
+  AUTOJS6_OPS_SUBPROTOCOL,
+  OPS_MAX_ARTIFACT_BYTES,
+  OPS_MAX_ARTIFACT_HEADER_BYTES,
+  OPS_MAX_JSON_FRAME_BYTES,
+  OPS_PROTOCOL_VERSION,
+  decodeAndVerifyMobileOpsArtifactFrame,
+  encodeMobileOpsArtifactFrame,
+  hasPngSignature,
+  isAllowedMobileOpsOperation,
+  isPlainObject,
+  isValidProtocolId,
+  parseMobileOpsArtifactFrameHeader,
+  parseMobileOpsOpenSessionCommand,
+  parseMobileOpsRequestFrame,
+  type MobileOpsArtifactHeader,
+  type MobileOpsOpenSessionCommand,
+  type MobileOpsResponseStatus,
+} from "@this-time-tech/rpa-mobile-protocol";
+
 import { isRecord } from "./protocol.js";
 
-/** Device operations protocol version. */
-export const OPS_PROTOCOL_VERSION = 1 as const;
+export {
+  ALLOWED_MOBILE_OPS_OPERATIONS,
+  AUTOJS6_OPS_SUBPROTOCOL,
+  OPS_MAX_ARTIFACT_BYTES,
+  OPS_MAX_ARTIFACT_HEADER_BYTES,
+  OPS_PROTOCOL_VERSION,
+  decodeAndVerifyMobileOpsArtifactFrame,
+  encodeMobileOpsArtifactFrame,
+  hasPngSignature,
+  parseMobileOpsArtifactFrameHeader,
+};
 
-/** Maximum accepted application frame size. */
-export const OPS_MAX_FRAME_BYTES = 64 * 1024;
+/** Maximum accepted application frame size (delegated to `@this-time-tech/rpa-mobile-protocol`). */
+export const OPS_MAX_FRAME_BYTES: number = OPS_MAX_JSON_FRAME_BYTES;
 
-/** Maximum screenshot payload relayed through the temporary operations WSS. */
-export const OPS_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
-
-/** Maximum JSON header embedded in a binary artifact frame. */
-export const OPS_MAX_ARTIFACT_HEADER_BYTES = 4 * 1024;
-
-/** Operations exposed by the short-lived maintenance channel. */
+/** Operations exposed by the short-lived maintenance channel (core protocol whitelist + Android local extensions). */
 export const DEVICE_OPS = [
-  "device.ops.capabilities",
-  "device.audio.get",
-  "device.audio.set",
-  "device.audio.mute",
-  "device.audio.unmute",
+  ...ALLOWED_MOBILE_OPS_OPERATIONS,
   "device.screen.brightness.get",
   "device.screen.brightness.set",
-  "device.storage.stat",
-  "device.files.list",
-  "device.foreground.get",
   "device.ui.target-at",
-  "device.network.get",
   "device.telephony.get",
   "device.alert.find",
-  "device.screen.capture",
 ] as const;
 
 /** A supported maintenance operation. */
 export type DeviceOpsOperation = (typeof DEVICE_OPS)[number];
 
 /** MQTT command asking a device to establish a temporary WSS session. */
-export interface DeviceOpsOpenSessionCommand {
-  protocolVersion: 1;
-  type: "OPEN_SESSION";
-  sessionId: string;
-  deviceId: string;
-  wsUrl: string;
-  nonce: string;
-  issuedAt: number;
-  expiresAt: number;
-}
+export type DeviceOpsOpenSessionCommand = MobileOpsOpenSessionCommand;
 
 /** Structured request received through the WSS session. */
 export interface DeviceOpsRequest {
@@ -59,12 +65,7 @@ export interface DeviceOpsRequest {
 }
 
 /** Terminal operation status. */
-export type DeviceOpsResponseStatus =
-  | "SUCCESS"
-  | "FAILURE"
-  | "TIMEOUT"
-  | "REJECTED"
-  | "CANCELLED";
+export type DeviceOpsResponseStatus = MobileOpsResponseStatus;
 
 /** Structured operation result sent through WSS. */
 export interface DeviceOpsResponse {
@@ -83,20 +84,7 @@ export interface DeviceOpsResponse {
 }
 
 /** Metadata prepended to a binary artifact frame. */
-export interface DeviceOpsArtifactHeader {
-  protocolVersion: 1;
-  type: "artifact";
-  sessionId: string;
-  requestId: string;
-  operation: "device.screen.capture";
-  artifactId: string;
-  mimeType: "image/png";
-  sizeBytes: number;
-  sha256: string;
-  width: number;
-  height: number;
-  capturedAt: number;
-}
+export type DeviceOpsArtifactHeader = MobileOpsArtifactHeader;
 
 /** Ephemeral screenshot returned by the trusted operation executor. */
 export interface DeviceOpsArtifact {
@@ -131,7 +119,7 @@ export function isDeviceOpsArtifact(
   );
 }
 
-/** Encode one artifact as a bounded binary WSS frame. */
+/** Encode one artifact as a bounded `uint32be | JSON | PNG` binary WSS frame verified against `@this-time-tech/rpa-mobile-protocol`. */
 export function encodeDeviceOpsArtifactFrame(
   request: Pick<DeviceOpsRequest, "sessionId" | "requestId">,
   artifact: DeviceOpsArtifact,
@@ -144,6 +132,12 @@ export function encodeDeviceOpsArtifactFrame(
     throw new DeviceOpsFailure(
       "SCREENSHOT_TOO_LARGE",
       "Screenshot exceeded the operations artifact limit",
+    );
+  }
+  if (!hasPngSignature(artifact.content)) {
+    throw new DeviceOpsFailure(
+      "SCREENSHOT_FORMAT_INVALID",
+      "Screenshot payload is missing a valid PNG signature",
     );
   }
   const header: DeviceOpsArtifactHeader = {
@@ -173,6 +167,17 @@ export function encodeDeviceOpsArtifactFrame(
   frame.writeUInt32BE(headerBytes.byteLength, 0);
   headerBytes.copy(frame, 4);
   artifact.content.copy(frame, 4 + headerBytes.byteLength);
+
+  // Self-verify frame layout against @this-time-tech/rpa-mobile-protocol canonical parser
+  try {
+    parseMobileOpsArtifactFrameHeader(frame, request.sessionId);
+  } catch {
+    throw new DeviceOpsFailure(
+      "SCREENSHOT_FORMAT_INVALID",
+      "Screenshot artifact frame failed protocol header verification",
+    );
+  }
+
   return frame;
 }
 
@@ -188,70 +193,49 @@ export class DeviceOpsFailure extends Error {
   }
 }
 
-/** Validate an identifier shared by MQTT and WSS envelopes. */
-function validId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{8,100}$/.test(value);
-}
-
-/** Parse a server request to open a temporary WSS session. */
+/** Parse a server request to open a temporary WSS session (delegates to `@this-time-tech/rpa-mobile-protocol`). */
 export function parseDeviceOpsOpenSessionCommand(
   value: unknown,
 ): DeviceOpsOpenSessionCommand {
-  if (!isRecord(value)) throw new Error("Ops command must be an object");
-  if (
-    value.protocolVersion !== OPS_PROTOCOL_VERSION ||
-    value.type !== "OPEN_SESSION" ||
-    !validId(value.sessionId) ||
-    typeof value.deviceId !== "string" ||
-    !/^[A-Za-z0-9._:-]{1,100}$/.test(value.deviceId) ||
-    !validId(value.nonce) ||
-    typeof value.wsUrl !== "string" ||
-    typeof value.issuedAt !== "number" ||
-    typeof value.expiresAt !== "number" ||
-    !Number.isFinite(value.issuedAt) ||
-    !Number.isFinite(value.expiresAt)
-  ) {
+  try {
+    return parseMobileOpsOpenSessionCommand(value);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes("credentials or query")) {
+      throw new Error("Ops endpoint must not contain credentials or query data");
+    }
+    if (msg.includes("wss://")) {
+      throw new Error("Ops endpoint must use WSS");
+    }
     throw new Error("Invalid ops open-session envelope");
   }
-  if (value.expiresAt <= value.issuedAt) {
-    throw new Error("Ops session expiry must be later than issue time");
-  }
-  if (value.expiresAt - value.issuedAt > 30 * 60 * 1000) {
-    throw new Error("Ops session exceeds the 30 minute maximum");
-  }
-  const url = new URL(value.wsUrl);
-  const loopback = url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  if (url.protocol !== "wss:" && !(url.protocol === "ws:" && loopback)) {
-    throw new Error("Ops endpoint must use WSS");
-  }
-  if (url.username || url.password || url.search || url.hash) {
-    throw new Error("Ops endpoint must not contain credentials or query data");
-  }
-  return {
-    protocolVersion: OPS_PROTOCOL_VERSION,
-    type: "OPEN_SESSION",
-    sessionId: value.sessionId,
-    deviceId: value.deviceId,
-    wsUrl: url.toString(),
-    nonce: value.nonce,
-    issuedAt: value.issuedAt,
-    expiresAt: value.expiresAt,
-  };
 }
 
-/** Parse and validate a WSS operation request. */
+/** Parse and validate a WSS operation request (delegates core whitelist frames to `@this-time-tech/rpa-mobile-protocol`). */
 export function parseDeviceOpsRequest(
   value: unknown,
   expectedSessionId: string,
 ): DeviceOpsRequest {
-  if (!isRecord(value)) throw new Error("Ops frame must be an object");
+  if (!isPlainObject(value)) throw new Error("Ops frame must be an object");
+  if (isAllowedMobileOpsOperation(value.operation)) {
+    try {
+      const parsed = parseMobileOpsRequestFrame(value, expectedSessionId);
+      return {
+        ...parsed,
+        params: { ...parsed.params },
+      };
+    } catch {
+      throw new Error("Invalid ops request envelope");
+    }
+  }
+
   if (
     value.protocolVersion !== OPS_PROTOCOL_VERSION ||
     value.type !== "request" ||
     value.sessionId !== expectedSessionId ||
-    !validId(value.requestId) ||
+    !isValidProtocolId(value.requestId) ||
     !DEVICE_OPS.some((operation) => operation === value.operation) ||
-    !isRecord(value.params) ||
+    !isPlainObject(value.params) ||
     typeof value.createdAt !== "number" ||
     typeof value.expiresAt !== "number" ||
     !Number.isFinite(value.createdAt) ||
@@ -271,7 +255,7 @@ export function parseDeviceOpsRequest(
     sessionId: value.sessionId,
     requestId: value.requestId,
     operation: value.operation as DeviceOpsOperation,
-    params: value.params,
+    params: { ...value.params },
     createdAt: value.createdAt,
     expiresAt: value.expiresAt,
   };
