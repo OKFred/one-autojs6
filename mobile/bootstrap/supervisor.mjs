@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const SUPERVISOR_VERSION = "1.0.2";
+const SUPERVISOR_VERSION = "1.0.3";
 const HEALTH_TIMEOUT_MS = 90_000;
 const RESTART_DELAY_MS = 5_000;
 const rootDirectory = path.resolve(
@@ -46,7 +46,7 @@ export function createStartupLogger(deploymentRoot, descriptor = {}) {
   const events = new Set([
     "SPAWN", "SPAWNED", "SPAWN_ERROR", "EXIT", "STDERR_ERROR", "STDERR_FRAME",
     "STDERR_SUMMARY", "READY", "READY_TIMEOUT", "EXIT_BEFORE_READY",
-    "ROLLBACK", "SUPERVISOR_FATAL",
+    "ROLLBACK", "PRUNE_WARNING", "SUPERVISOR_FATAL",
   ]);
   return (event, details = {}) => {
     if (!events.has(event)) return;
@@ -394,31 +394,52 @@ function writeOutcome(descriptor, phase, code, message) {
   });
 }
 
-/** 清理发布目录，仅保留当前和两个历史版本。 */
-function pruneReleases(active, previous) {
-  const releasesRoot = path.join(rootDirectory, "releases");
-  if (!fs.existsSync(releasesRoot)) return;
-  const pinned = new Set([
-    path.resolve(active.releaseDirectory),
-    previous ? path.resolve(previous.releaseDirectory) : "",
-  ]);
-  const directories = fs
-    .readdirSync(releasesRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => {
+/**
+ * 清理发布目录，仅保留当前和两个历史版本；清理或状态读取权限异常仅记非致命告警，绝不中断主循环。
+ * @param {object} active 当前活动发布描述。
+ * @param {object|null|undefined} previous 上一健康发布描述。
+ * @param {{ deploymentRoot?: string, log?: (event: string, details?: object) => void, removeDirectory?: (targetPath: string) => void }} [options] 可注入测试选项。
+ */
+export function pruneReleases(active, previous, options = {}) {
+  const deploymentRoot = options.deploymentRoot || rootDirectory;
+  const log = options.log || createStartupLogger(deploymentRoot, active);
+  const removeDirectory =
+    options.removeDirectory ||
+    ((targetPath) => fs.rmSync(targetPath, { recursive: true, force: true }));
+  try {
+    const releasesRoot = path.join(deploymentRoot, "releases");
+    if (!fs.existsSync(releasesRoot)) return;
+    const pinned = new Set([
+      path.resolve(active.releaseDirectory),
+      previous?.releaseDirectory ? path.resolve(previous.releaseDirectory) : "",
+    ]);
+    const directories = [];
+    for (const entry of fs.readdirSync(releasesRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
       const fullPath = path.join(releasesRoot, entry.name);
-      return { fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs };
-    })
-    .sort((left, right) => right.mtimeMs - left.mtimeMs);
-  const keep = new Set([...pinned].filter(Boolean));
-  for (const item of directories) {
-    if (keep.size >= 3) break;
-    keep.add(path.resolve(item.fullPath));
-  }
-  for (const item of directories) {
-    if (!keep.has(path.resolve(item.fullPath))) {
-      fs.rmSync(item.fullPath, { recursive: true, force: true });
+      try {
+        directories.push({ fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs });
+      } catch (error) {
+        log("PRUNE_WARNING", { errorName: error?.name, errorCode: error?.code });
+      }
     }
+    directories.sort((left, right) => right.mtimeMs - left.mtimeMs);
+    const keep = new Set([...pinned].filter(Boolean));
+    for (const item of directories) {
+      if (keep.size >= 3) break;
+      keep.add(path.resolve(item.fullPath));
+    }
+    for (const item of directories) {
+      if (!keep.has(path.resolve(item.fullPath))) {
+        try {
+          removeDirectory(item.fullPath);
+        } catch (error) {
+          log("PRUNE_WARNING", { errorName: error?.name, errorCode: error?.code });
+        }
+      }
+    }
+  } catch (error) {
+    log("PRUNE_WARNING", { errorName: error?.name, errorCode: error?.code });
   }
 }
 
@@ -446,7 +467,7 @@ async function activatePending(previous) {
   if (healthy) {
     log("READY");
     fs.rmSync(pendingPath, { force: true });
-    pruneReleases(pending, previous);
+    pruneReleases(pending, previous, { deploymentRoot: rootDirectory, log });
     return { descriptor: pending, child, healthy: true };
   }
   log(!child || child.startupError || child.exitCode !== null || child.signalCode !== null
@@ -465,6 +486,32 @@ async function activatePending(previous) {
   return { descriptor: previous, child: spawnClient(previous), healthy: false };
 }
 
+/**
+ * 检查是否存在结构完整的待激活描述；若文件损坏则安全清理，防止阻塞常规启动。
+ * @param {string} [candidatePath] 待激活描述文件路径。
+ * @returns {boolean} 存在且结构合法时返回 true。
+ */
+export function hasValidPendingActivation(candidatePath = pendingPath) {
+  if (!fs.existsSync(candidatePath)) return false;
+  try {
+    const candidate = readJson(candidatePath);
+    if (
+      typeof candidate.releaseDirectory === "string" &&
+      candidate.releaseDirectory.length > 0 &&
+      typeof candidate.entrypoint === "string" &&
+      candidate.entrypoint.length > 0 &&
+      typeof candidate.deploymentId === "string" &&
+      candidate.deploymentId.length > 0
+    ) {
+      return true;
+    }
+  } catch {
+    // 清理崩溃中断遗留的半包或损坏 JSON。
+  }
+  fs.rmSync(candidatePath, { force: true });
+  return false;
+}
+
 /** supervisor 主循环。 */
 async function main() {
   fs.mkdirSync(runDirectory, { recursive: true });
@@ -473,7 +520,14 @@ async function main() {
   }
   let descriptor = readJson(activePath);
   switchCurrentLink(descriptor.releaseDirectory);
-  let child = spawnClient(descriptor);
+  let child;
+  if (hasValidPendingActivation(pendingPath)) {
+    const activated = await activatePending(descriptor);
+    descriptor = activated.descriptor;
+    child = activated.child;
+  } else {
+    child = spawnClient(descriptor);
+  }
   while (true) {
     const result = await waitForExit(child);
     if (result.code === 98 && fs.existsSync(pendingPath)) {

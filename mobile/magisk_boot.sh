@@ -37,6 +37,10 @@ launch() {
         note TERMUX_OWNER_MISMATCH
         return 1
     fi
+    STATE_DIR=/data/data/com.termux/files/home/.local/share/one-autojs6
+    if [ "$mode" = boot ] && [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ]; then
+        chown -hR 10256:10256 "$STATE_DIR" 2>/dev/null || note STATE_OWNER_REPAIR_WARN
+    fi
     if ! as_termux 'test -x "$PREFIX/bin/sshd"
         test -x "$PREFIX/bin/setsid"
         test -x "$PREFIX/bin/node"

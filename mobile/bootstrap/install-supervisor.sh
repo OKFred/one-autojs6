@@ -51,7 +51,11 @@ if [ -e "$TARGET_RELEASE" ]; then
     echo "Release already exists: $TARGET_RELEASE" >&2
     exit 1
 fi
-cp -a "$RELEASE_SOURCE" "$TARGET_RELEASE"
+cp -R "$RELEASE_SOURCE" "$TARGET_RELEASE"
+if find "$DEPLOYMENT_ROOT" ! -user "$(id -u)" -print -quit 2>/dev/null | grep -q .; then
+    echo "MIXED_UID_DETECTED: run chown -hR $(id -u):$(id -g) $DEPLOYMENT_ROOT before starting supervisor" >&2
+    exit 1
+fi
 SUPERVISOR_TARGET="$DEPLOYMENT_ROOT/bootstrap/supervisor.mjs"
 SUPERVISOR_TEMP="$SUPERVISOR_TARGET.$$.tmp"
 cp "$SCRIPT_DIR/supervisor.mjs" "$SUPERVISOR_TEMP"
