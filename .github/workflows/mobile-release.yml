@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: "26.15.1"
+          node-version-file: .nvmrc
       - name: Enable pnpm
         run: npm install -g --allow-scripts=pnpm pnpm@12.29.0
       - name: Configure GitHub Packages registry auth
