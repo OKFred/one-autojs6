@@ -8,12 +8,15 @@ importers:
 
   mobile:
     dependencies:
+      '@this-time-tech/rpa-core':
+        specifier: 0.2.0
+        version: 0.2.0
       '@this-time-tech/rpa-mobile-android':
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.2.0
+        version: 0.2.0
       '@this-time-tech/rpa-mobile-protocol':
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.2.0
+        version: 0.2.0
       dotenv:
         specifier: ^16.4.7
         version: 16.4.7
@@ -286,14 +289,14 @@ packages:
     resolution: {integrity: sha512-DxOVZCX0uDe3S9QQqXk6mnnQ7nEaqI5gPwuNQ7dDQCXY00Qp0CIa5N1LNYKCcW1DYTJceOvRvNujL5hgnQmqOA==}
     engines: {node: '>=5.10'}
 
-  '@this-time-tech/rpa-core@0.1.0':
-    resolution: {integrity: sha512-W0v9p9v8bcFr4uEhmofAe3oEFmxkECIbPj5wSaucOoOnKiblOEW6+jy+y92l3oGy9MQv1X+mIiolb+VJ8MAPlg==, tarball: https://npm.pkg.github.com/download/@this-time-tech/rpa-core/0.1.0/07ec8557fd24fe8ec127b40d486e427ddc622a06}
+  '@this-time-tech/rpa-core@0.2.0':
+    resolution: {integrity: sha512-eXsu6adOTCu9VX95kII/dcK5yChdbIgjWrbmfTa5KkyqW7OqBthnuDPq1L2mfN9W6GbgIz0Ug5LO71KPBf3Bpw==, tarball: https://npm.pkg.github.com/download/@this-time-tech/rpa-core/0.2.0/1c86104b484bf27aad0e2e8315103e92c81c33c1}
 
-  '@this-time-tech/rpa-mobile-android@0.1.0':
-    resolution: {integrity: sha512-a2fQ8nejR3OvpKFrB/VRD2dzTTIldcgKTF+BiL9DSsnAHIhx4km7UF4hswn3cK+d/F3Mr405r0tC+X8nDPu86g==, tarball: https://npm.pkg.github.com/download/@this-time-tech/rpa-mobile-android/0.1.0/b0633531b66a91b951a62445d6c2a3ac67129a73}
+  '@this-time-tech/rpa-mobile-android@0.2.0':
+    resolution: {integrity: sha512-aH31es1EhTF2zdu8VY8UdbtUun872SGVuetEoiICm0Dk/Pl7mv/pciK0cyQ0vOueXuwmaTZ/au2eg34/BxqZBw==, tarball: https://npm.pkg.github.com/download/@this-time-tech/rpa-mobile-android/0.2.0/feb0122e20a596dd7a2ecd4d3254c1d04c59266e}
 
-  '@this-time-tech/rpa-mobile-protocol@0.1.0':
-    resolution: {integrity: sha512-TClmBH2dPlbxX2OQb4FgkrocknLa4ERrW0f8YHvIHdHPrPsOcImubBwRPZ4mzPRMpD6RUXTSvn4XuM1CGY3Dww==, tarball: https://npm.pkg.github.com/download/@this-time-tech/rpa-mobile-protocol/0.1.0/acba66e9680a5cbbd2792c887679fd051e9364d0}
+  '@this-time-tech/rpa-mobile-protocol@0.2.0':
+    resolution: {integrity: sha512-+/NnYwpPsmCHX4LAUQU6bozfLFVI8xKOlw1TNDj5pLZnFqw1S9vxIfNHbfmxZm0jf87nfhbTtzvh4+X/k7iPXg==, tarball: https://npm.pkg.github.com/download/@this-time-tech/rpa-mobile-protocol/0.2.0/2e5228a7860c3834d9d2a0021374be4df9fe29b2}
 
   '@types/json-schema@7.0.15':
     resolution: {integrity: sha512-5+fP8P8MFNC+AyZCDxrB2pkZFPGzqQWUzpSeuuVLvm8VMcorNYavBqoFcxK8bQz4Qsbn4oUEEem4wDLfcysGHA==}
@@ -948,16 +951,16 @@ snapshots:
       ntlm: 0.1.3
       readable-stream: 3.6.2
 
-  '@this-time-tech/rpa-core@0.1.0': {}
+  '@this-time-tech/rpa-core@0.2.0': {}
 
-  '@this-time-tech/rpa-mobile-android@0.1.0':
+  '@this-time-tech/rpa-mobile-android@0.2.0':
     dependencies:
-      '@this-time-tech/rpa-core': 0.1.0
-      '@this-time-tech/rpa-mobile-protocol': 0.1.0
+      '@this-time-tech/rpa-core': 0.2.0
+      '@this-time-tech/rpa-mobile-protocol': 0.2.0
 
-  '@this-time-tech/rpa-mobile-protocol@0.1.0':
+  '@this-time-tech/rpa-mobile-protocol@0.2.0':
     dependencies:
-      '@this-time-tech/rpa-core': 0.1.0
+      '@this-time-tech/rpa-core': 0.2.0
 
   '@types/json-schema@7.0.15': {}
 

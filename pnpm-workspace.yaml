@@ -7,3 +7,6 @@ minimumReleaseAgeExclude:
   - '@this-time-tech/rpa-core@0.1.0'
   - '@this-time-tech/rpa-mobile-android@0.1.0'
   - '@this-time-tech/rpa-mobile-protocol@0.1.0'
+  - '@this-time-tech/rpa-core@0.2.0'
+  - '@this-time-tech/rpa-mobile-android@0.2.0'
+  - '@this-time-tech/rpa-mobile-protocol@0.2.0'
