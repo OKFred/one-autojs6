@@ -13,8 +13,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@this-time-tech/rpa-mobile-android": "link:../../../this-time-tech/infra-rpa/packages/mobile/android",
-    "@this-time-tech/rpa-mobile-protocol": "link:../../../this-time-tech/infra-rpa/packages/mobile/protocol",
+    "@this-time-tech/rpa-mobile-android": "0.1.0",
+    "@this-time-tech/rpa-mobile-protocol": "0.1.0",
     "dotenv": "^16.4.7",
     "mqtt": "^5.10.3",
     "ws": "^8.21.1"
