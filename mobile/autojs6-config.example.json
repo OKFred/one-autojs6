@@ -21,12 +21,12 @@
   "security": {
     "allowedScriptIds": [
       "device.apps.list",
+      "device.screen.lock",
       "app.install",
       "app.version.check",
       "app.update.store",
       "app.update.zip",
       "file.download",
-      "tiktok.post",
       "device.network.switch",
       "device.network.routing.apply",
       "device.network.routing.disable"
@@ -56,28 +56,13 @@
     "allowedRelayOrigins": ["wss://control.example.com"],
     "localScrcpyUrl": "ws://127.0.0.1:8886/"
   },
-  "tiktok": {
-    "expectedHandle": "your_tiktok_handle",
-    "allowedMaterialRoots": [
-      "/sdcard/Download/tiktok-materials",
-      "/sdcard/Download",
-      "/sdcard/DCIM/Camera"
-    ],
-    "minIntervalSeconds": 1800,
-    "maxPostsPerDay": 3,
-    "materialReuseSeconds": 86400,
-    "captionReuseSeconds": 86400,
+  "inputMethod": {
     "adbKeyboard": {
       "enabled": false,
       "apkSha256": ""
-    },
-    "networkPolicy": {
-      "enabled": false,
-      "allowedCountries": ["GB"],
-      "requireWifi": true,
-      "probeTimeoutMs": 12000
     }
   },
+  "scenarioBundles": [],
   "events": {
     "battery": { "enabled": true, "debounceMs": 1000 },
     "network": { "enabled": true, "debounceMs": 1000 },

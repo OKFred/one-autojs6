@@ -30,7 +30,15 @@ assert.deepEqual(resolveReportChannels("both"), {
 });
 
 assert.equal(DEFAULT_CONFIG.phoneHealthTelemetry.enabled, false);
-assert.deepEqual(DEFAULT_CONFIG.tiktok.commitReview, { required: false, timeoutSeconds: 180 });
+assert.equal(
+  DEFAULT_CONFIG.security.allowedScriptIds.includes("device.screen.lock"),
+  true,
+);
+assert.deepEqual(DEFAULT_CONFIG.inputMethod.adbKeyboard, {
+  enabled: false,
+  apkSha256: "",
+});
+assert.deepEqual(DEFAULT_CONFIG.scenarioBundles, []);
 
 const temporaryRoot = fs.mkdtempSync(
   path.join(os.tmpdir(), "autojs6-config-test-"),
@@ -60,13 +68,19 @@ try {
         intervalSeconds: 1,
         outboxLimit: 5000,
       },
+      inputMethod: {
+        adbKeyboard: {
+          enabled: true,
+          apkSha256: "A".repeat(64),
+        },
+      },
       tasks: { queueLimit: 999 },
     }),
   );
   process.env.AUTOJS6_CONFIG_PATH = configPath;
-  const loaded = loadConfig().config;
+  const loadedResult = loadConfig();
+  const loaded = loadedResult.config;
   const allowed = loaded.security.allowedScriptIds;
-  assert.deepEqual(loaded.tiktok.commitReview, { required: false, timeoutSeconds: 180 });
   assert.equal(allowed.includes("device.network.routing.apply"), true);
   assert.equal(allowed.includes("device.network.routing.disable"), true);
   assert.equal(loaded.remoteControl.enabled, true);
@@ -83,19 +97,39 @@ try {
     intervalSeconds: 60,
     outboxLimit: 1440,
   });
+  assert.deepEqual(loaded.inputMethod.adbKeyboard, {
+    enabled: true,
+    apkSha256: "a".repeat(64),
+  });
   assert.equal(loaded.tasks.queueLimit, 256);
-  assert.equal(allowed.includes("iph-order.preflight"), false);
-  fs.writeFileSync(configPath, JSON.stringify({ security: { allowedScriptIds: ["iph-order.preflight"] } }));
-  assert.equal(loadConfig().config.security.allowedScriptIds.includes("iph-order.preflight"), true);
-  for (const [input, expected] of [
-    [{ required: true, timeoutSeconds: 180 }, { required: true, timeoutSeconds: 180 }],
-    [{ required: "true", timeoutSeconds: 999 }, { required: false, timeoutSeconds: 180 }],
-    [{ required: true, timeoutSeconds: 1 }, { required: true, timeoutSeconds: 30 }],
-    [{ required: false, timeoutSeconds: 60 }, { required: false, timeoutSeconds: 60 }],
-  ]) {
-    fs.writeFileSync(configPath, JSON.stringify({ tiktok: { commitReview: input } }));
-    assert.deepEqual(loadConfig().config.tiktok.commitReview, expected);
-  }
+
+  // 向后兼容旧手机 environment.json 中的未知历史业务字段与嵌套 adbKeyboard。
+  const legacyHash = "b".repeat(64);
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      security: { allowedScriptIds: ["device.apps.list", "demo.flow.run"] },
+      legacyBusinessProfile: {
+        expectedAccount: "demo_account",
+        maxRunsPerDay: 3,
+        adbKeyboard: {
+          enabled: true,
+          apkSha256: legacyHash.toUpperCase(),
+        },
+      },
+    }),
+  );
+  const legacyLoaded = loadConfig();
+  assert.deepEqual(legacyLoaded.config.inputMethod.adbKeyboard, {
+    enabled: true,
+    apkSha256: legacyHash,
+  });
+  assert.deepEqual(legacyLoaded.config.scenarioBundles, []);
+  assert.deepEqual(
+    (legacyLoaded.rawConfig.legacyBusinessProfile as Record<string, unknown>)
+      .expectedAccount,
+    "demo_account",
+  );
 } finally {
   if (previousConfigPath === undefined) delete process.env.AUTOJS6_CONFIG_PATH;
   else process.env.AUTOJS6_CONFIG_PATH = previousConfigPath;

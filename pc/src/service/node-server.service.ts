@@ -20,18 +20,44 @@ interface ApiEnvelope<T> {
   data: T;
 }
 
-/** PC 允许请求的手机可信脚本标识。 */
-export type TrustedScriptId =
-  | "iph-order.preflight"
-  | "iph-order.preview"
-  | "device.apps.list"
-  | "app.install"
-  | "app.version.check"
-  | "app.update.store"
-  | "app.update.zip"
-  | "file.download"
-  | "tiktok.post"
-  | "device.network.switch";
+/** PC 内置通用核心脚本标识列表。 */
+export const CORE_TRUSTED_SCRIPT_IDS = [
+  "device.apps.list",
+  "device.screen.lock",
+  "app.install",
+  "app.version.check",
+  "app.update.store",
+  "app.update.zip",
+  "file.download",
+  "device.network.switch",
+] as const;
+
+const MANAGEMENT_ONLY_SCRIPT_IDS = new Set([
+  "device.network.routing.apply",
+  "device.network.routing.disable",
+]);
+
+/** PC 允许请求的内置通用或动态场景脚本标识。 */
+export type CoreTrustedScriptId = (typeof CORE_TRUSTED_SCRIPT_IDS)[number];
+export type TrustedScriptId = CoreTrustedScriptId | (string & {});
+
+/**
+ * 校验脚本标识是否符合通用内置脚本或 ScenarioBundle 脚本规范，且不属于专用管理面内部脚本。
+ *
+ * @param value 待校验脚本标识。
+ * @returns 合法可下发脚本 ID 时返回 true。
+ */
+export function isValidTrustedScriptId(
+  value: unknown,
+): value is TrustedScriptId {
+  return (
+    typeof value === "string" &&
+    value.length >= 3 &&
+    value.length <= 100 &&
+    /^[a-z0-9]+(?:[._-][a-z0-9]+)+$/.test(value) &&
+    !MANAGEMENT_ONLY_SCRIPT_IDS.has(value)
+  );
+}
 
 /** Node Server 客户端部署视图。 */
 export interface ClientDeployment {
@@ -329,7 +355,17 @@ export class NodeServerService {
     return target;
   }
 
-  /** 下发一项手机本地可信脚本任务。 */
+  /**
+   * 下发一项手机本地或已激活场景包的可信脚本任务。
+   *
+   * @param scriptId 手机端注册的内置或场景可信脚本标识。
+   * @param params 结构化脚本参数对象。
+   * @param timeoutSeconds 任务总超时秒数。
+   * @param clientId 可选目标设备标识。
+   * @param requestedPriority 可选调度优先级。
+   * @param preemptRunning 是否显式抢占同级或更低优先级运行中任务。
+   * @returns 异步受理的任务信息。
+   */
   public async dispatch(
     scriptId: TrustedScriptId,
     params: Record<string, unknown>,
@@ -338,6 +374,18 @@ export class NodeServerService {
     requestedPriority?: TaskPriority,
     preemptRunning = false,
   ): Promise<DispatchedTask> {
+    if (!isValidTrustedScriptId(scriptId)) {
+      throw new Error("A valid trusted scriptId is required");
+    }
+    if (!isRecord(params)) {
+      throw new Error("params must be a JSON object");
+    }
+    if (
+      scriptId === "device.screen.lock" &&
+      Object.keys(params).length !== 0
+    ) {
+      throw new Error("device.screen.lock accepts only an empty params object");
+    }
     const targetClientId = this.resolveTargetClientId(clientId);
     const priority = normalizePriority(requestedPriority, scriptId);
     if (typeof preemptRunning !== "boolean") {

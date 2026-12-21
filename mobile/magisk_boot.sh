@@ -1,61 +1,78 @@
 #!/system/bin/sh
-# Magisk boot script for one-autojs6 EMQX daemon
+# Pixel: existing Magisk service entry. Never run a Termux executable as root.
+set -eu
+umask 077
 
-LOG_FILE="/sdcard/Download/emqx_boot.log"
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] autojs6_emqx.sh triggered by Magisk" > "$LOG_FILE"
+# Emit fixed status codes, never daemon output, credentials or device identifiers.
+note() {
+    if [ "$mode" = --check ]; then echo "$1"; else /system/bin/log -t AutoJS6Boot "$1" || :; fi
+}
 
-# 0. Initial delay
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Sleeping for 2 seconds before proceeding..." >> "$LOG_FILE"
-sleep 2
+# A fixed user and fixed payload. Re-check the UID after any Termux reinstall.
+as_termux() {
+    su -g 10256 -G 3003 -G 9997 -G 1078 -G 3009 u0_a256 -c "
+        set -eu
+        umask 077
+        test \"\$(/system/bin/id -u)\" = 10256
+        unset LD_PRELOAD
+        export ANDROID_DATA=/data ANDROID_ROOT=/system HOME=/data/data/com.termux/files/home PREFIX=/data/data/com.termux/files/usr TMPDIR=/data/data/com.termux/files/usr/tmp PATH=/data/data/com.termux/files/usr/bin:/data/data/com.termux/files/usr/bin/applets:/system/bin TERM=xterm-256color
+        cd \"\$HOME\"
+        $1
+    " </dev/null >/dev/null 2>&1
+}
 
-# 1. Wait for boot to complete (with a 3-minute timeout limit)
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Waiting for system boot..." >> "$LOG_FILE"
-BOOT_READY=0
-for i in $(seq 1 90); do
-    if [ "$(getprop sys.boot_completed)" = "1" ]; then
-        BOOT_READY=1
-        break
+# Wait outside the Magisk boot path. BOOT_COMPLETED alone is not sufficient for CE data.
+ready() {
+    [ "$(getprop sys.boot_completed)" = 1 ] &&
+        [ "$(getprop sys.user.0.ce_available)" = true ]
+}
+
+launch() {
+    if ! ready; then
+        if [ "$mode" = --check ]; then note WAITING_FOR_UNLOCK; return 1; fi
+        note WAITING_FOR_UNLOCK
+        until ready; do sleep 10; done
     fi
-    sleep 2
-done
-
-if [ "$BOOT_READY" -eq 1 ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] System boot completed." >> "$LOG_FILE"
-else
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Warning: Boot wait timeout (3 mins), continuing anyway..." >> "$LOG_FILE"
-fi
-
-# 2. Wait for network (with a 90-second timeout limit)
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Waiting for network..." >> "$LOG_FILE"
-NETWORK_READY=0
-for i in $(seq 1 30); do
-    if ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1; then
-        NETWORK_READY=1
-        break
+    if [ "$(stat -c %u /data/data/com.termux/files/home 2>/dev/null)" != 10256 ]; then
+        note TERMUX_OWNER_MISMATCH
+        return 1
     fi
-    sleep 3
-done
+    if ! as_termux 'test -x "$PREFIX/bin/sshd"
+        test -x "$PREFIX/bin/setsid"
+        test -x "$PREFIX/bin/node"
+        test -x "$PREFIX/bin/bash"
+        test -x "$PREFIX/bin/flock"'; then
+        note TERMUX_ENV_UNAVAILABLE
+        return 1
+    fi
+    if [ "$mode" = boot ]; then
+        as_termux '"$PREFIX/bin/sshd"' || note SSHD_ALREADY_BOUND_OR_FAILED
+    fi
+    if ! as_termux 'cd .local/share/one-autojs6
+        test -r bootstrap/node_daemon.sh
+        test -r bootstrap/supervisor.mjs
+        test -r active.json
+        test -w run
+        bash -n bootstrap/node_daemon.sh'; then
+        note SUPERVISOR_UNREADABLE
+        return 1
+    fi
+    if [ "$mode" = --check ]; then note BOOT_CHECK_OK; return 0; fi
+    # MQTT already retries offline; a failed public ping must never block startup.
+    if as_termux 'cd .local/share/one-autojs6
+        setsid -f flock -n -F run/boot.lock bash bootstrap/node_daemon.sh'; then
+        note SUPERVISOR_LAUNCH_REQUESTED
+    else
+        note SUPERVISOR_LAUNCH_FAILED
+        return 1
+    fi
+}
 
-if [ "$NETWORK_READY" -eq 1 ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Network is up. Starting Termux daemon..." >> "$LOG_FILE"
-else
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Warning: Network timeout (90s), but trying to start daemon anyway." >> "$LOG_FILE"
-fi
-
-# 2.5 Start Termux sshd
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting Termux sshd..." >> "$LOG_FILE"
-su -G 3003 -G 9997 -G 1078 -G 3009 u0_a256 -c "export ANDROID_DATA='/data' ANDROID_ROOT='/system' HOME='/data/data/com.termux/files/home' PREFIX='/data/data/com.termux/files/usr' TMPDIR='/data/data/com.termux/files/usr/tmp' LD_PRELOAD='/data/data/com.termux/files/usr/lib/libtermux-exec-ld-preload.so' PATH='/data/data/com.termux/files/usr/bin:/data/data/com.termux/files/usr/bin/applets:\$PATH' TERM='xterm-256color'; /data/data/com.termux/files/usr/bin/sshd" >> "$LOG_FILE" 2>&1 &
-
-# 3. Define the path for the daemon script
-DAEMON_SCRIPT="/data/data/com.termux/files/home/workspace/one-autojs6/mobile/node_daemon.sh"
-
-if [ ! -f "$DAEMON_SCRIPT" ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Error: $DAEMON_SCRIPT not found!" >> "$LOG_FILE"
-    exit 1
-fi
-
-# 4. Run the script as Termux user (u0_a256) with full Termux environment and required groups
-su -G 3003 -G 9997 -G 1078 -G 3009 u0_a256 -c "export ANDROID_DATA='/data' ANDROID_ROOT='/system' HOME='/data/data/com.termux/files/home' PREFIX='/data/data/com.termux/files/usr' TMPDIR='/data/data/com.termux/files/usr/tmp' LD_PRELOAD='/data/data/com.termux/files/usr/lib/libtermux-exec-ld-preload.so' PATH='/data/data/com.termux/files/usr/bin:/data/data/com.termux/files/usr/bin/applets:\$PATH' TERM='xterm-256color'; bash $DAEMON_SCRIPT" >> "$LOG_FILE" 2>&1 &
-
-
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Daemon started in background." >> "$LOG_FILE"
+mode=boot
+case "$#" in
+    0) launch </dev/null >/dev/null 2>&1 & ;;
+    1) [ "$1" = --check ] || exit 2
+       mode=--check
+       launch ;;
+    *) exit 2 ;;
+esac

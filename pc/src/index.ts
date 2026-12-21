@@ -3,7 +3,6 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import dotenv from "dotenv";
-import { startCampaignWorker } from "./tiktok-campaign-runner.js";
 import { MqttService } from "./service/mqtt.service.js";
 import { registerSwagger } from "./swagger.js";
 import { WebSocketServer } from "ws";
@@ -35,7 +34,6 @@ import {
   createUpdate,
   checkUpdate,
   executeUpdate,
-  tiktokPost,
   proxyFile,
   downloadFile,
   switchNetwork,
@@ -108,7 +106,6 @@ const MQTT_PORT = parseInt(process.env.MQTT_PORT, 10);
 // 1. 初始化 MQTT Broker 服务
 // ==========================================
 MqttService.getInstance().init(MQTT_PORT);
-startCampaignWorker();
 
 // ==========================================
 // 2. 初始化 Hono HTTP 服务与绑定路由
@@ -211,9 +208,6 @@ app.post("/api/apps/check-update", checkUpdate);
 
 // 执行宿主应用更新自动化
 app.post("/api/apps/execute-update", executeUpdate);
-
-// 执行 TikTok 自动发帖
-app.post("/api/tiktok/post", tiktokPost);
 
 // 手机通用下载与传文件
 app.post("/api/files/download", downloadFile);

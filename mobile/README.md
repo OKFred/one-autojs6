@@ -24,15 +24,15 @@ v2 客户端没有远程 JavaScript/Shell 执行实现，也不订阅旧公共�
 | scriptId                | 文件                                    | 用途                                             |
 | ----------------------- | --------------------------------------- | ------------------------------------------------ |
 | `device.apps.list`      | `task-scripts/device_apps_list.js`      | 获取已安装应用列表                               |
+| `device.screen.lock`    | `task-scripts/device_screen_lock.js`    | 优先无障碍全局动作锁屏，失败回退睡眠按键         |
 | `app.install`           | `task-scripts/app_install.js`           | 下载并安装已登记的 HTTPS APK                     |
 | `app.version.check`     | `task-scripts/app_version_check.js`     | 检查本机应用版本                                 |
 | `app.update.store`      | `task-scripts/app_update_store.js`      | 通过应用商店更新                                 |
 | `app.update.zip`        | `task-scripts/app_update_zip.js`        | 安全解压并安装 HTTPS ZIP 更新包                  |
 | `file.download`         | `task-scripts/file_download.js`         | 下载文件到 `/sdcard/`                            |
-| `tiktok.post`           | `task-scripts/tiktok_post_v2.js`        | 图片/视频发布、素材轮换、标题/详情选择和链接回传 |
 | `device.network.switch` | `task-scripts/device_network_switch.js` | Wi-Fi、以太网和蜂窝网络切换与失败恢复            |
 
-新增脚本时需要同时修改 `src/task-registry.ts` 与 Node Server 的可信脚本目录，并随手机客户端部署对应文件。不要让服务端传文件路径。
+通用设备管理脚本内置于 `src/task-registry.ts`；私有业务场景通过不可变 `ScenarioBundle` 归档部署至 `<deploymentRoot>/scenarios/<bundleId>/<bundleVersion>/` 并动态合并注册，服务端不传任意脚本路径。
 
 ## 正式发布与隔离部署
 
@@ -55,62 +55,18 @@ v2 客户端没有远程 JavaScript/Shell 执行实现，也不订阅旧公共�
 - 队列按 `HIGH > NORMAL > LOW` 执行，同级保持接收顺序。
 - 网络切换默认 HIGH，其他脚本默认 NORMAL；旧请求可省略优先级和抢占字段。
 - `preemptRunning=true` 只在新任务优先级不低于运行中任务时生效。原任务返回 `CANCELLED/PREEMPTED_BY_TASK`，不会自动重跑。
-- 所有脚本均允许显式抢占，但 TikTok、安装、下载、更新和网络切换可能已经产生不可回滚副作用，调用方必须明确承担风险。
+- 所有脚本均允许显式抢占，但应用安装、下载、更新、网络切换及已越过提交检查点的场景任务可能已经产生不可回滚副作用，调用方必须明确承担风险。
 - 网络检测最长 120 秒，任务最长 150 秒。PC/Node 默认多预留 20 秒，手机最终执行端要求至少保留 15 秒用于失败恢复和结果回传。
 
-## TikTok 参数示例
+## 动态场景包（ScenarioBundle）与受控输入法
 
-```json
-{
-  "clientId": "phone-001",
-  "scriptId": "tiktok.post",
-  "params": {
-    "materialDir": "/sdcard/Download/tiktok-materials",
-    "imagePaths": [],
-    "videoPaths": [],
-    "titles": ["今天的小记录", "分享一个瞬间"],
-    "detailsPool": ["喜欢就收藏起来吧", "你更喜欢图片还是视频？"],
-    "minIntervalSeconds": 1800,
-    "maxPostsPerDay": 3,
-    "linkMaxAttempts": 8,
-    "linkRetrySeconds": 15
-  },
-  "timeoutMs": 420000
-}
-```
+部署命令可在 `environment.config.scenarioBundles` 中声明一组带 SHA-256 摘要的场景包引用：
 
-上述 JSON 作为 Node Server `POST /admin/mobile/async-task/dispatch` 的请求体。最终作品链接位于任务详情的 `resultDataJson.postUrl`（字段本身为 JSON 字符串）。
+- 部署管理器流式下载 HTTPS 归档、校验字节数与 SHA-256、检查压缩包安全边界、校验 `scenario-manifest.json` 与逐文件 SHA-256 后，原子安装到 `<deploymentRoot>/scenarios/<bundleId>/<bundleVersion>`（缓存命中时直接复用）。
+- 落盘写入 `environments/<environment>/revisions/<revision>.json` 时自动剥离临时预签名 `artifactUrl`。
+- 客户端启动时动态加载激活的 `scenarioBundles`，支持 `kind: "autojs"` 与 `kind: "client"` 两种脚本模式；命中 `security.allowedScriptIds` 白名单的场景脚本自动加入 `capabilities.trustedScripts` 上报。
 
-图片详情或视频文案需要确定性输入时，可在手机本机配置中启用受信任的
-`com.github.uiautomator/.AdbKeyboard`。仓库默认关闭；启用前必须把已安装
-APK 的 SHA-256 写入 `tiktok.adbKeyboard.apkSha256`。客户端仅在
-`tiktok.post/publish` 执行期间临时启用并切换输入法，结束、超时、抢占或
-进程重启后都会恢复原输入法并重新禁用该包。任务参数不能覆盖这些本机设置，
-也不会启动该包的 UIAutomator、HTTP、屏幕或模拟定位服务。
-
-可在本机配置中启用 `tiktok.networkPolicy`，作为所有会打开 TikTok 的动作的
-发布前网络门禁。初始只允许 `GB`：两个独立 IPv4 地区探针必须一致，IPv6
-必须同样命中允许地区或完全不可用；任一地区条件失败都会在打开 TikTok 前
-拒绝任务。`ip111.cn` 作为辅助连通性诊断，不参与放行判定，因为部分代理节点
-会单独阻断该站。探针结果只记录国家代码、时间和耗时，不记录完整公网 IP。
-任务参数不能关闭门禁或覆盖探针地址。
-
-```json
-{
-  "tiktok": {
-    "networkPolicy": {
-      "enabled": true,
-      "allowedCountries": ["GB"],
-      "requireWifi": true,
-      "probeTimeoutMs": 12000
-    }
-  }
-}
-```
-
-路由节点或设备 ACL 变更后，可在手机 Termux 中运行 `pnpm network:check`。
-它会在至少两分钟内连续采样五次，且不会输出公网 IP。PassWall 页面上的
-“点我检测”只代表节点/主线路基础连通性，不能代替这项手机实际出口检查。
+场景任务需要确定性输入法时，可在手机本机配置 `inputMethod.adbKeyboard` 中启用受信任的 `com.github.uiautomator/.AdbKeyboard`（默认关闭，启用前必须写入已安装 APK 的 `apkSha256`）。进程异常退出重启后会自动恢复原默认输入法。
 
 任务超时或显式抢占时，客户端先用 AutoJS6 `engines.all()` 精确匹配并停止
 当前任务脚本；不会停止事件监听。只有定向停止失败时才使用整包
@@ -248,7 +204,7 @@ manifest；调试 helper 时可将构建产物临时放到 `/data/local/tmp` 做
 {"protocolVersion":2,"action":"CANCEL","commandId":"command_123","taskId":"task_12345","createdAt":1762310400000,"expiresAt":1762310460000}
 ```
 
-取消命令必须非 retained，有效期最长 5 分钟。排队任务会直接返回 `CANCELLED/OPERATOR_CANCELLED`。运行任务先停止对应 AutoJS 引擎，必要时才使用整包停止兜底；已经越过 TikTok 提交边界时返回 `CANCELLED/PUBLISH_OUTCOME_UNKNOWN` 且 `retrySafe=false`。处于本地预检和准备阶段的短暂 `STARTING` 状态不可取消。MQTT PUBACK 只代表命令送达 Broker，控制端必须等待原任务终态，不能提前显示“已终止”。
+取消命令必须非 retained，有效期最长 5 分钟。排队任务会直接返回 `CANCELLED/OPERATOR_CANCELLED`。运行任务先停止对应 AutoJS 引擎，必要时才使用整包停止兜底；已经越过外部副作用提交边界时返回 `CANCELLED/SIDE_EFFECT_OUTCOME_UNKNOWN` 且 `retrySafe=false`。处于本地预检和准备阶段的短暂 `STARTING` 状态不可取消。MQTT PUBACK 只代表命令送达 Broker，控制端必须等待原任务终态，不能提前显示“已终止”。
 
 ## 手机健康遥测
 

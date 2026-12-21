@@ -1,6 +1,10 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import {
+  parseScenarioBundleReference,
+  type ScenarioBundleReference,
+} from "@this-time-tech/rpa-mobile-protocol";
 import { isRecord } from "./protocol.js";
 import {
   DEFAULT_LOCAL_SCRCPY_URL,
@@ -16,27 +20,11 @@ export interface EventObserverConfig {
   packageDenyList: string[];
 }
 
-/** TikTok 发布的本机安全策略。 */
-export interface TikTokConfig {
-  expectedHandle?: string;
-  allowedMaterialRoots: string[];
-  minIntervalSeconds: number;
-  maxPostsPerDay: number;
-  materialReuseSeconds: number;
-  captionReuseSeconds: number;
-  commitReview?: {
-    required: boolean;
-    timeoutSeconds: number;
-  };
+/** 本机受控输入法辅助配置。 */
+export interface InputMethodConfig {
   adbKeyboard: {
     enabled: boolean;
     apkSha256: string;
-  };
-  networkPolicy: {
-    enabled: boolean;
-    allowedCountries: string[];
-    requireWifi: boolean;
-    probeTimeoutMs: number;
   };
 }
 
@@ -90,7 +78,8 @@ export interface Autojs6Config {
   ops: DeviceOpsConfig;
   remoteControl: RemoteControlConfig;
   phoneHealthTelemetry: PhoneHealthTelemetryConfig;
-  tiktok: TikTokConfig;
+  inputMethod: InputMethodConfig;
+  scenarioBundles: ScenarioBundleReference[];
   events: Record<
     "battery" | "network" | "sms" | "notification",
     EventObserverConfig
@@ -118,12 +107,12 @@ export const DEFAULT_CONFIG: Autojs6Config = {
   security: {
     allowedScriptIds: [
       "device.apps.list",
+      "device.screen.lock",
       "app.install",
       "app.version.check",
       "app.update.store",
       "app.update.zip",
       "file.download",
-      "tiktok.post",
       "device.network.switch",
       "device.network.routing.apply",
       "device.network.routing.disable",
@@ -157,28 +146,13 @@ export const DEFAULT_CONFIG: Autojs6Config = {
     intervalSeconds: 60,
     outboxLimit: 180,
   },
-  tiktok: {
-    commitReview: { required: false, timeoutSeconds: 180 },
-    allowedMaterialRoots: [
-      "/sdcard/Download/tiktok-materials",
-      "/sdcard/Download",
-      "/sdcard/DCIM/Camera",
-    ],
-    minIntervalSeconds: 1800,
-    maxPostsPerDay: 3,
-    materialReuseSeconds: 86400,
-    captionReuseSeconds: 86400,
+  inputMethod: {
     adbKeyboard: {
       enabled: false,
       apkSha256: "",
     },
-    networkPolicy: {
-      enabled: false,
-      allowedCountries: ["GB"],
-      requireWifi: true,
-      probeTimeoutMs: 12000,
-    },
   },
+  scenarioBundles: [],
   events: {
     battery: { ...DEFAULT_EVENT, enabled: true },
     network: { ...DEFAULT_EVENT, enabled: true },
@@ -188,7 +162,7 @@ export const DEFAULT_CONFIG: Autojs6Config = {
 };
 
 /**
- * 解析设备上报通道；supervisor 注入的管理 URL 不受业务环境模板关闭。
+ * 解析设备上报通道；supervisor 注入的管理 URL 不受环境模板关闭。
  *
  * @param transport 环境模板声明的上报模式。
  * @param managementReportUrl supervisor 注入的设备级 HTTPS 上报地址。
@@ -207,13 +181,23 @@ export function resolveReportChannels(
   };
 }
 
-/** 返回当前 mobile 项目的根目录。 */
+/**
+ * 返回当前 mobile 项目的根目录。
+ *
+ * @returns mobile 包根目录绝对路径。
+ */
 function getMobileRoot(): string {
   const currentFile = fileURLToPath(import.meta.url);
   return path.resolve(path.dirname(currentFile), "..");
 }
 
-/** 从未知输入中提取字符串数组。 */
+/**
+ * 从未知输入中提取字符串数组。
+ *
+ * @param value 未知配置值。
+ * @param fallback 类型不匹配时的默认值。
+ * @returns 已验证的字符串数组。
+ */
 function stringArray(value: unknown, fallback: string[]): string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string")
     ? value
@@ -252,7 +236,15 @@ function localScrcpyUrl(value: unknown, fallback: string): string {
   }
 }
 
-/** 将有限整数配置约束在安全范围内。 */
+/**
+ * 将有限整数配置约束在安全范围内。
+ *
+ * @param value 未知配置输入。
+ * @param fallback 非数字时的回退默认值。
+ * @param minimum 最小允许整数。
+ * @param maximum 最大允许整数。
+ * @returns 截断并夹紧后的整数。
+ */
 function boundedInteger(
   value: unknown,
   fallback: number,
@@ -263,14 +255,25 @@ function boundedInteger(
   return Math.max(minimum, Math.min(Math.trunc(value), maximum));
 }
 
-/** 返回严格限定的遥测主题标识，非法值退化为空字符串。 */
+/**
+ * 返回严格限定的遥测主题标识，非法值退化为空字符串。
+ *
+ * @param value 未知标识字符串。
+ * @returns 安全遥测标识符或空字符串。
+ */
 function telemetryIdentifier(value: unknown): string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value)
     ? value
     : "";
 }
 
-/** 合并单个事件配置。 */
+/**
+ * 合并单个事件配置。
+ *
+ * @param value 未知事件配置对象。
+ * @param fallback 默认事件配置。
+ * @returns 合并后的事件监听配置。
+ */
 function mergeEventConfig(
   value: unknown,
   fallback: EventObserverConfig,
@@ -295,21 +298,88 @@ function mergeEventConfig(
 }
 
 /**
- * 读取并校验 `autojs6-config.json`。文件不存在时使用安全默认值。
+ * 解析通用输入法配置，并向后兼容历史环境文件中嵌套在其他配置块下的 `adbKeyboard` 字段。
  *
- * @returns 配置与实际读取路径。
+ * @param parsed 顶层已解析配置对象。
+ * @returns 归一化后的本机输入法配置。
  */
-export function loadConfig(): { config: Autojs6Config; configPath: string } {
+function resolveInputMethodConfig(
+  parsed: Record<string, unknown>,
+): InputMethodConfig {
+  let candidate: Record<string, unknown> | null = null;
+  if (isRecord(parsed.inputMethod)) {
+    candidate = isRecord(parsed.inputMethod.adbKeyboard)
+      ? parsed.inputMethod.adbKeyboard
+      : parsed.inputMethod;
+  } else {
+    for (const [key, section] of Object.entries(parsed)) {
+      if (key === "inputMethod" || !isRecord(section)) continue;
+      if (isRecord(section.adbKeyboard)) {
+        candidate = section.adbKeyboard;
+        break;
+      }
+    }
+  }
+  return {
+    adbKeyboard: {
+      enabled:
+        candidate !== null && typeof candidate.enabled === "boolean"
+          ? candidate.enabled
+          : DEFAULT_CONFIG.inputMethod.adbKeyboard.enabled,
+      apkSha256:
+        candidate !== null && typeof candidate.apkSha256 === "string"
+          ? candidate.apkSha256.trim().toLowerCase()
+          : DEFAULT_CONFIG.inputMethod.adbKeyboard.apkSha256,
+    },
+  };
+}
+
+/**
+ * 解析可选的动态场景包引用数组。
+ *
+ * @param value 顶层 `scenarioBundles` 配置字段。
+ * @returns 经过协议层校验的场景包引用列表。
+ */
+function parseConfiguredScenarioBundles(
+  value: unknown,
+): ScenarioBundleReference[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error("scenarioBundles must be an array");
+  }
+  const seenBundleIds = new Set<string>();
+  return value.map((item) => {
+    const reference = parseScenarioBundleReference(item);
+    if (seenBundleIds.has(reference.bundleId)) {
+      throw new Error(`Duplicate scenario bundleId: ${reference.bundleId}`);
+    }
+    seenBundleIds.add(reference.bundleId);
+    return reference;
+  });
+}
+
+/**
+ * 读取并校验 `autojs6-config.json`（或 `AUTOJS6_CONFIG_PATH`）。
+ * 文件不存在时使用安全默认值；未知历史扩展字段不会报错，并通过 `rawConfig` 原样透传给动态场景包。
+ *
+ * @returns 归一化配置、原始配置对象与实际读取路径。
+ */
+export function loadConfig(): {
+  config: Autojs6Config;
+  rawConfig: Record<string, unknown>;
+  configPath: string;
+} {
   const configPath =
     process.env.AUTOJS6_CONFIG_PATH ||
     path.join(getMobileRoot(), "autojs6-config.json");
   if (!fs.existsSync(configPath)) {
-    return { config: DEFAULT_CONFIG, configPath };
+    return { config: DEFAULT_CONFIG, rawConfig: {}, configPath };
   }
 
   const parsed: unknown = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  if (!isRecord(parsed))
+  if (!isRecord(parsed)) {
     throw new Error("autojs6-config.json must be an object");
+  }
   const mqtt = isRecord(parsed.mqtt) ? parsed.mqtt : {};
   const report = isRecord(parsed.report) ? parsed.report : {};
   const security = isRecord(parsed.security) ? parsed.security : {};
@@ -321,12 +391,12 @@ export function loadConfig(): { config: Autojs6Config; configPath: string } {
   const phoneHealthTelemetry = isRecord(parsed.phoneHealthTelemetry)
     ? parsed.phoneHealthTelemetry
     : {};
-  const tiktok = isRecord(parsed.tiktok) ? parsed.tiktok : {};
   const events = isRecord(parsed.events) ? parsed.events : {};
   const qos = mqtt.qos === 0 || mqtt.qos === 2 ? mqtt.qos : 1;
 
   return {
     configPath,
+    rawConfig: { ...parsed },
     config: {
       deviceId:
         typeof parsed.deviceId === "string" ? parsed.deviceId : undefined,
@@ -362,7 +432,7 @@ export function loadConfig(): { config: Autojs6Config; configPath: string } {
               security.allowedScriptIds,
               DEFAULT_CONFIG.security.allowedScriptIds,
             ),
-            // 分流属于固定管理面能力，不能被业务环境模板移除。
+            // 分流属于固定管理面能力，不能被环境模板移除。
             "device.network.routing.apply",
             "device.network.routing.disable",
           ]),
@@ -461,90 +531,8 @@ export function loadConfig(): { config: Autojs6Config; configPath: string } {
           1440,
         ),
       },
-      tiktok: {
-        commitReview: {
-          required: isRecord(tiktok.commitReview) && tiktok.commitReview.required === true,
-          timeoutSeconds: boundedInteger(
-            isRecord(tiktok.commitReview) ? tiktok.commitReview.timeoutSeconds : undefined,
-            180,
-            30,
-            180,
-          ),
-        },
-        expectedHandle:
-          typeof tiktok.expectedHandle === "string" &&
-          tiktok.expectedHandle.trim()
-            ? tiktok.expectedHandle.trim().replace(/^@/, "")
-            : DEFAULT_CONFIG.tiktok.expectedHandle,
-        allowedMaterialRoots: stringArray(
-          tiktok.allowedMaterialRoots,
-          DEFAULT_CONFIG.tiktok.allowedMaterialRoots,
-        ),
-        minIntervalSeconds: boundedInteger(
-          tiktok.minIntervalSeconds,
-          DEFAULT_CONFIG.tiktok.minIntervalSeconds,
-          60,
-          86400,
-        ),
-        maxPostsPerDay: boundedInteger(
-          tiktok.maxPostsPerDay,
-          DEFAULT_CONFIG.tiktok.maxPostsPerDay,
-          1,
-          100,
-        ),
-        materialReuseSeconds: boundedInteger(
-          tiktok.materialReuseSeconds,
-          DEFAULT_CONFIG.tiktok.materialReuseSeconds,
-          0,
-          2592000,
-        ),
-        captionReuseSeconds: boundedInteger(
-          tiktok.captionReuseSeconds,
-          DEFAULT_CONFIG.tiktok.captionReuseSeconds,
-          0,
-          2592000,
-        ),
-        adbKeyboard: {
-          enabled:
-            isRecord(tiktok.adbKeyboard) &&
-            typeof tiktok.adbKeyboard.enabled === "boolean"
-              ? tiktok.adbKeyboard.enabled
-              : DEFAULT_CONFIG.tiktok.adbKeyboard.enabled,
-          apkSha256:
-            isRecord(tiktok.adbKeyboard) &&
-            typeof tiktok.adbKeyboard.apkSha256 === "string"
-              ? tiktok.adbKeyboard.apkSha256.trim().toLowerCase()
-              : DEFAULT_CONFIG.tiktok.adbKeyboard.apkSha256,
-        },
-        networkPolicy: {
-          enabled:
-            isRecord(tiktok.networkPolicy) &&
-            typeof tiktok.networkPolicy.enabled === "boolean"
-              ? tiktok.networkPolicy.enabled
-              : DEFAULT_CONFIG.tiktok.networkPolicy.enabled,
-          allowedCountries: stringArray(
-            isRecord(tiktok.networkPolicy)
-              ? tiktok.networkPolicy.allowedCountries
-              : undefined,
-            DEFAULT_CONFIG.tiktok.networkPolicy.allowedCountries,
-          )
-            .map((country) => country.trim().toUpperCase())
-            .filter((country) => /^[A-Z]{2}$/.test(country)),
-          requireWifi:
-            isRecord(tiktok.networkPolicy) &&
-            typeof tiktok.networkPolicy.requireWifi === "boolean"
-              ? tiktok.networkPolicy.requireWifi
-              : DEFAULT_CONFIG.tiktok.networkPolicy.requireWifi,
-          probeTimeoutMs: boundedInteger(
-            isRecord(tiktok.networkPolicy)
-              ? tiktok.networkPolicy.probeTimeoutMs
-              : undefined,
-            DEFAULT_CONFIG.tiktok.networkPolicy.probeTimeoutMs,
-            3000,
-            30000,
-          ),
-        },
-      },
+      inputMethod: resolveInputMethodConfig(parsed),
+      scenarioBundles: parseConfiguredScenarioBundles(parsed.scenarioBundles),
       events: {
         battery: mergeEventConfig(
           events.battery,

@@ -130,7 +130,7 @@ function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-/** 管理 TikTok 发布期间 AdbKeyboard 的校验、启用与崩溃恢复（底层命令构建委托 `@this-time-tech/rpa-mobile-android`）。 */
+/** 管理任务执行期间 AdbKeyboard 的校验、启用与崩溃恢复（底层命令构建委托 `@this-time-tech/rpa-mobile-android`）。 */
 export class AdbKeyboardManager {
   readonly recoveryPath: string;
   private readonly config: AdbKeyboardConfig;
@@ -184,7 +184,13 @@ export class AdbKeyboardManager {
     throw lastError;
   }
 
-  async activateForPublish(taskId: string): Promise<boolean> {
+  /**
+   * 为指定任务校验并临时启用 AdbKeyboard。
+   *
+   * @param taskId 当前执行任务的稳定标识。
+   * @returns 启用成功返回 true；配置未启用返回 false。
+   */
+  async activateForTask(taskId: string): Promise<boolean> {
     if (!this.config.enabled) return false;
     if (!/^[A-Za-z0-9_-]{8,100}$/.test(taskId)) {
       throw new Error("ADB_KEYBOARD_INVALID_TASK_ID");
@@ -307,6 +313,21 @@ export class AdbKeyboardManager {
     }
   }
 
+  /**
+   * 兼容旧调用方的输入法临时启用入口。
+   *
+   * @param taskId 当前执行任务的稳定标识。
+   * @returns 启用成功返回 true；配置未启用返回 false。
+   */
+  async activateForPublish(taskId: string): Promise<boolean> {
+    return this.activateForTask(taskId);
+  }
+
+  /**
+   * 按恢复状态文件还原原默认输入法并清理恢复记录。
+   *
+   * @returns 存在待恢复记录且成功还原时返回 true。
+   */
   async restore(): Promise<boolean> {
     if (!fs.existsSync(this.recoveryPath)) return false;
     let value: unknown;

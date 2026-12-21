@@ -22,6 +22,12 @@ case "$ENVIRONMENT" in
 esac
 
 DEPLOYMENT_ROOT="${AUTOJS6_DEPLOYMENT_ROOT:-$HOME/.local/share/one-autojs6}"
+# Installing from adb/su as root leaves 0600 descriptors unreadable at the next boot.
+if [ -d /data/data/com.termux/files/home ] &&
+    [ "$(id -u)" != "$(stat -c %u /data/data/com.termux/files/home)" ]; then
+    echo "INSTALL_REQUIRES_TERMUX_UID" >&2
+    exit 1
+fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PACKAGE_VERSION="$(node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(!/^v\d+\.\d+\.\d+/.test(p.releaseVersion))process.exit(2);process.stdout.write(p.releaseVersion)' "$RELEASE_SOURCE/release-manifest.json")"
 RELEASE_DIGEST="${AUTOJS6_BOOTSTRAP_RELEASE_DIGEST:-}"

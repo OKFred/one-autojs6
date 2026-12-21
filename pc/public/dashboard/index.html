@@ -226,7 +226,7 @@
           <option value="/api/devices/update">设备自更新 (devices/update)</option>
           <option value="/api/apps/check-update">检查宿主更新 (apps/check-update)</option>
           <option value="/api/apps/execute-update">执行宿主更新 (apps/execute-update)</option>
-          <option value="/api/tiktok/post">TikTok v2（默认预检，可编辑 JSON 后发布）</option>
+          <option value="/api/tasks">通用可信脚本任务 (tasks)</option>
           <option value="/api/files/download?protocol=smb&url=smb://192.168.1.4/share/test.jpg&fileName=test.jpg">文件统一下发 (files/download)</option>
         </select>
         <button @click="sendCommand" :disabled="isSending">
@@ -409,27 +409,11 @@
         };
 
         watch(selectedCommand, (value) => {
-          requestBody.value = value === '/api/tiktok/post'
+          requestBody.value = value === '/api/tasks'
             ? JSON.stringify({
-                contractVersion: 2,
-                action: 'preflight',
-                media: {
-                  mode: 'direct',
-                  kind: 'video',
-                  path: '/sdcard/Download/tiktok-materials/example.mp4'
-                },
-                content: {
-                  title: 'Evening walk',
-                  details: 'A quiet moment from today.'
-                },
-                policy: {
-                  minIntervalSeconds: 1800,
-                  maxPostsPerDay: 3,
-                  materialReuseSeconds: 86400,
-                  captionReuseSeconds: 86400
-                },
-                link: { maxAttempts: 8, retrySeconds: 15 },
-                timeout: 420
+                scriptId: 'device.screen.lock',
+                params: {},
+                timeout: 15
               }, null, 2)
             : '{}';
         });

@@ -29,6 +29,15 @@ import {
   type DeviceTaskResult,
   type TaskStatus,
 } from "./protocol.js";
+import {
+  activateScenarioBundles,
+  executeActiveScenarioClientTask,
+  getActiveScenarioScript,
+  readScenarioBundleTextFile,
+  type LoadedScenarioScript,
+  type ScenarioAutoJsRunOptions,
+  type ScenarioScriptExecutionResult,
+} from "./scenario-bundle-loader.js";
 import { buildObserverScript } from "./scripts/index.js";
 import {
   getRegisteredScript,
@@ -50,22 +59,6 @@ import {
   type DeviceTaskStateSnapshot,
 } from "./task-state.js";
 import { deliverPersistedTaskResult } from "./task-result-delivery.js";
-import { TikTokLedger } from "./tiktok-ledger.js";
-import { TikTokCommitAckGate, tikTokCommitReviewTimeoutMs } from "./tiktok-commit-ack.js";
-import {
-  applyTikTokPublicationCheckpoint,
-  applyTikTokScriptResult,
-  importLegacyTikTokState,
-  markTikTokPublicationPhase,
-  prepareTikTokTask,
-  tikTokPostSettingsSummary,
-  tikTokCreativeEvidenceSummary,
-  type PreparedTikTokTask,
-} from "./tiktok-policy.js";
-import {
-  attestTikTokNetwork,
-  TikTokNetworkPolicyError,
-} from "./tiktok-network-policy.js";
 import { getEmqxBrokerUrl, rejectedSubscriptionTopics } from "./utils/mqtt.js";
 import {
   deploymentRuntimeInfo,
@@ -86,8 +79,6 @@ import { AndroidNetworkChangeMonitor } from "./network-change-monitor.js";
 import type { NetworkRoutingStatus } from "./network-routing.js";
 import { createHttpReportError } from "./report-error.js";
 import { PhoneHealthReporter } from "./phone-health.js";
-import { runIphOrderPreflight } from "./iph-order-preflight.js";
-import { runIphOrderPreview } from "./iph-order-preview.js";
 
 const currentFile = fileURLToPath(import.meta.url);
 const sourceDirectory = path.dirname(currentFile);
@@ -112,7 +103,13 @@ const rtcSidecarDigest = releaseManifest.files[RTC_SIDECAR_RELEASE_PATH];
 const RESULT_OUTBOX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const TASK_STATE_MAX_BYTES = 256 * 1024;
 
-/** 格式化本地日期。 */
+/**
+ * 格式化本地日期字符串。
+ *
+ * @param date 待格式化的日期实例。
+ * @param withTime 是否附带时分秒毫秒。
+ * @returns 格式化后的本地时间字符串。
+ */
 function formatLocalDate(date: Date, withTime = false): string {
   const pad = (value: number, length = 2) =>
     String(value).padStart(length, "0");
@@ -158,7 +155,7 @@ if (!mqttUsername || !mqttHost) {
   throw new Error("EMQX_USERNAME and EMQX_HOST are required in .env");
 }
 
-const { config, configPath } = loadConfig();
+const { config, rawConfig, configPath } = loadConfig();
 const deviceId = config.deviceId || mqttUsername;
 if (!/^[A-Za-z0-9._:-]{1,100}$/.test(deviceId)) {
   throw new Error(
@@ -169,7 +166,6 @@ const brokerUrl = getEmqxBrokerUrl();
 const autojsPackageName = "org.autojs.autojs6";
 const autojsAccessibilityService =
   "org.autojs.autojs6/org.autojs.autojs.core.accessibility.AccessibilityServiceUsher";
-const tikTokPackageName = "com.zhiliaoapp.musically";
 const tempScriptBase = process.env.TEMP_SCRIPT_DIR || "/sdcard/Download";
 const tempScriptDirectory =
   process.env.AUTOJS6_TEMP_SCRIPT_DIR ||
@@ -224,46 +220,38 @@ if (config.remoteControl.enabled && !reportToken) {
   throw new Error("Remote-control relay requires AUTOJS6_REPORT_TOKEN");
 }
 
-/** 将旧共享目录中的 TikTok 去重历史迁移到 Termux 私有账本。 */
-function migrateLegacyTikTokState(): void {
-  try {
-    const result = importLegacyTikTokState(
-      new TikTokLedger(stateDirectory),
-      "/sdcard/Download/tiktok_post_state.json",
-      config.tiktok.allowedMaterialRoots,
-    );
-    if (result.imported) {
-      console.log(
-        `[TikTok] Migrated legacy reuse history (${result.materialFingerprints} media, ${result.captionFingerprints} captions)`,
-      );
-    }
-  } catch (error) {
-    console.warn(
-      "[TikTok] Legacy history migration was deferred; the original file was preserved",
-      error,
-    );
-  }
+if (config.scenarioBundles.length > 0) {
+  const loadedBundles = await activateScenarioBundles({
+    deploymentRoot: deploymentRootDirectory,
+    references: config.scenarioBundles,
+  });
+  console.log(
+    `[SCENARIO] Activated ${loadedBundles.length} scenario bundle(s)`,
+  );
 }
 
-migrateLegacyTikTokState();
-
 const adbKeyboardManager = new AdbKeyboardManager(
-  config.tiktok.adbKeyboard,
+  config.inputMethod.adbKeyboard,
   sharedStateDirectory,
 );
 try {
   if (await adbKeyboardManager.recoverOnStartup()) {
-    console.log("[TikTok] Recovered input method state after interrupted task");
+    console.log("[IME] Recovered input method state after interrupted task");
   }
 } catch (error) {
   console.error(
-    "[TikTok] Input method recovery failed; refusing to accept device tasks",
+    "[IME] Input method recovery failed; refusing to accept device tasks",
     error,
   );
   throw error;
 }
 
-/** 隐去 MQTT URL 中的认证信息，避免凭据进入控制台和本地日志。 */
+/**
+ * 隐去 MQTT URL 中的认证信息，避免凭据进入控制台和本地日志。
+ *
+ * @param value 原始 Broker 连接地址。
+ * @returns 脱敏后的 Broker 地址。
+ */
 function redactBrokerUrl(value: string): string {
   try {
     const parsed = new URL(value);
@@ -291,63 +279,23 @@ interface ActiveTask {
   checkpointAckFilePath: string;
   engineStopScriptPath: string;
   engineStopResultPath: string;
-  tiktok?: PreparedTikTokTask;
   adbKeyboardActive: boolean;
   cleanupPromise?: Promise<void>;
   checkpointPolling?: boolean;
-  commitReviewAbort?: AbortController;
-  commitAckGate?: TikTokCommitAckGate;
-  commitReviewRejected?: boolean;
 }
 
-/**
- * Wait for one local same-draft release after immutable checkpoint persistence and before ACK.
- * @param current The one currently executing native task.
- * @param checkpoint Original trusted-script COMMITTING checkpoint.
- * @returns True only for unchanged legacy flow or a consumed local review on the same live draft.
- */
-async function reviewTikTokCommittingCheckpoint(current: ActiveTask, checkpoint: Record<string, unknown>): Promise<boolean> {
-  const timeoutMs = tikTokCommitReviewTimeoutMs(config.tiktok, current.tiktok);
-  if (!timeoutMs) return true;
-  if (current.commitReviewRejected || !current.tiktok) return false;
-  const prepared = current.tiktok;
-  const record = prepared.ledger.get(prepared.request.publicationId);
-  const proof = tikTokPostSettingsSummary(record).postSettingsEvidence;
-  const checkpointBinding = JSON.stringify(checkpoint);
-  const isCurrent = () => {
-    if (activeTask !== current || current.cleanupPromise || Date.now() >= current.deadlineAt) return false;
-    try { return JSON.stringify(JSON.parse(fs.readFileSync(current.checkpointFilePath, "utf8"))) === checkpointBinding; }
-    catch { return false; }
-  };
-  try {
-    if (!record || !proof || !record.media.expectedSha256) throw new Error("COMMIT_REVIEW_INVALID_CONTEXT");
-    current.commitReviewAbort ??= new AbortController();
-    current.commitAckGate ??= new TikTokCommitAckGate();
-    await current.commitAckGate.wait({
-      action: "publish",
-      phase: "COMMITTING",
-      taskId: current.request.taskId,
-      publicationId: record.publicationId,
-      mediaSha256: record.media.expectedSha256,
-      captionSha256: crypto.createHash("sha256").update(JSON.stringify({ title: record.caption.title, details: record.caption.details })).digest("hex"),
-      checkpointNonce: typeof checkpoint.checkpointNonce === "string" ? checkpoint.checkpointNonce : "",
-      checkpointTimestamp: typeof checkpoint.timestamp === "number" ? checkpoint.timestamp : 0,
-      postSettingsEvidence: proof,
-    }, {
-      stateDirectory,
-      enabled: true,
-      timeoutMs: Math.min(timeoutMs, Math.max(0, current.deadlineAt - Date.now() - 120000)),
-      signal: current.commitReviewAbort.signal,
-      isCurrent,
-    });
-    if (!isCurrent()) throw new Error("COMMIT_REVIEW_CANCELLED");
-    return true;
-  } catch (error) {
-    current.commitReviewRejected = true;
-    const code = error instanceof Error && /^COMMIT_REVIEW_[A-Z_]+$/.test(error.message) ? error.message : "COMMIT_REVIEW_REJECTED";
-    console.warn(`[TikTok] ${code}; COMMITTING was not acknowledged`);
-    return false;
-  }
+interface ActiveClientTask {
+  request: DeviceTaskRequest;
+  enqueuedAt: number;
+  startedAt: number;
+  deadlineAt: number;
+  sideEffectCommitted: boolean;
+  checkpointPhase: string;
+  abort: AbortController;
+  cancelReason?: "OPERATOR_CANCELLED" | "PREEMPTED_BY_TASK" | "TASK_TIMEOUT" | "FORCED_BY_DEPLOYMENT";
+  preemptedByTaskId?: string;
+  controlCommandId?: string;
+  deploymentId?: string;
 }
 
 interface TaskResultOutboxEntry {
@@ -367,8 +315,8 @@ const taskQueue: QueuedDeviceTask[] = [];
 const queuedTaskIds = new Set<string>();
 const deliveringResultIds = new Set<string>();
 let activeTask: ActiveTask | null = null;
+let activeClientTask: ActiveClientTask | null = null;
 let isStartingTask = false;
-let iphPreviewOperation: { taskId: string; abort: AbortController } | null = null;
 let startingTask: {
   request: DeviceTaskRequest;
   enqueuedAt: number;
@@ -379,6 +327,7 @@ const taskStateSessionStartedAt = Date.now();
 let taskStateRevision = 0;
 let taskStateTimer: NodeJS.Timeout | null = null;
 let queueSequence = 0;
+let subScriptSequence = 0;
 let taskIntakeChain = Promise.resolve();
 let taskControlIntakeChain = Promise.resolve();
 let deploymentIntakeChain = Promise.resolve();
@@ -394,7 +343,12 @@ const lastPublishedEvents = new Map<
   { key: string; timestamp: number }
 >();
 
-/** 构造最小在线状态消息。 */
+/**
+ * 构造最小在线状态消息。
+ *
+ * @param status 设备在线或离线状态。
+ * @returns 标准 Presence 上报载荷。
+ */
 function presence(status: "ONLINE" | "OFFLINE"): DevicePresencePayload {
   return {
     protocolVersion: PROTOCOL_VERSION,
@@ -408,12 +362,14 @@ function presence(status: "ONLINE" | "OFFLINE"): DevicePresencePayload {
 const deviceInfoPromise: Promise<DeviceInfoPayload> = collectDeviceInfo(
   deviceId,
   clientVersion,
-  listRegisteredScripts().filter(({ scriptId }) =>
-    config.security.allowedScriptIds.includes(scriptId),
-  ).map(({ scriptId, version }) => ({
-    scriptId,
-    version,
-  })),
+  listRegisteredScripts()
+    .filter(({ scriptId }) =>
+      config.security.allowedScriptIds.includes(scriptId),
+    )
+    .map(({ scriptId, version }) => ({
+      scriptId,
+      version,
+    })),
   runtimeDeployment,
   { enabled: config.ops.enabled, operations: [...DEVICE_OPS] },
 );
@@ -439,21 +395,29 @@ const mqttClient = mqtt.connect(brokerUrl, {
 /** Publish the current privacy-safe task stack as a retained MQTT snapshot. */
 function publishTaskState(): void {
   taskStateRevision += 1;
+  const runningEntry = activeTask
+    ? {
+        request: activeTask.request,
+        enqueuedAt: activeTask.enqueuedAt,
+        startedAt: activeTask.startedAt,
+        launched: activeTask.launched,
+      }
+    : activeClientTask
+      ? {
+          request: activeClientTask.request,
+          enqueuedAt: activeClientTask.enqueuedAt,
+          startedAt: activeClientTask.startedAt,
+          launched: true,
+        }
+      : null;
   const snapshot = buildTaskStateSnapshot({
     deviceId,
     sessionId: taskStateSessionId,
     sessionStartedAt: taskStateSessionStartedAt,
     revision: taskStateRevision,
     timestamp: Date.now(),
-    active: activeTask
-      ? {
-          request: activeTask.request,
-          enqueuedAt: activeTask.enqueuedAt,
-          startedAt: activeTask.startedAt,
-          launched: activeTask.launched,
-        }
-      : iphPreviewOperation && startingTask ? { ...startingTask, launched: true } : null,
-    starting: iphPreviewOperation ? null : startingTask,
+    active: runningEntry,
+    starting: runningEntry ? null : startingTask,
     queue: taskQueue,
   });
   const serialized = JSON.stringify(snapshot);
@@ -472,26 +436,46 @@ function publishTaskState(): void {
   );
 }
 
-/** Mark one dequeued task as preparing and refresh the retained stack. */
-function markTaskStarting(request: DeviceTaskRequest, enqueuedAt: number): void {
+/**
+ * Mark one dequeued task as preparing and refresh the retained stack.
+ *
+ * @param request 已出队准备启动的任务请求。
+ * @param enqueuedAt 任务最初入队时间戳。
+ */
+function markTaskStarting(
+  request: DeviceTaskRequest,
+  enqueuedAt: number,
+): void {
   isStartingTask = true;
   startingTask = { request, enqueuedAt, startedAt: Date.now() };
   publishTaskState();
 }
 
-/** Clear the short preparation phase and refresh the retained stack. */
+/**
+ * Clear the short preparation phase and refresh the retained stack.
+ *
+ * @param taskId 结束准备阶段的任务 ID。
+ */
 function clearTaskStarting(taskId: string): void {
   if (startingTask?.request.taskId === taskId) startingTask = null;
   isStartingTask = false;
   publishTaskState();
 }
 
-/** 强制管理 MQTT 套接字按当前默认路由重新建立。 */
+/**
+ * 强制管理 MQTT 套接字按当前默认路由重新建立。
+ *
+ * @returns 重连完成的 Promise。
+ */
 function reconnectManagementMqtt(): Promise<void> {
   return forceReconnectMqtt(mqttClient);
 }
 
-/** 上报不含公网 IP 的最新分流运行状态，并用 retained 消息覆盖旧状态。 */
+/**
+ * 上报不含公网 IP 的最新分流运行状态，并用 retained 消息覆盖旧状态。
+ *
+ * @param status 当前网络分流状态快照。
+ */
 function publishNetworkRoutingStatus(status: NetworkRoutingStatus): void {
   const payload = { protocolVersion: 1 as const, deviceId, ...status };
   if (mqttClient.connected) {
@@ -539,7 +523,12 @@ setInterval(
   60_000,
 );
 
-/** 将设备上报发送到配置的 HTTPS 接口。 */
+/**
+ * 将设备上报发送到配置的 HTTPS 接口。
+ *
+ * @param kind 上报端点类别。
+ * @param payload 对应的结构化上报载荷。
+ */
 async function postReport(
   kind:
     | "presence"
@@ -572,7 +561,14 @@ async function postReport(
   }
 }
 
-/** 发送设备上报；双通道模式复用完全相同的 eventId 和载荷。 */
+/**
+ * 发送设备上报；双通道模式复用完全相同的 eventId 和载荷。
+ *
+ * @param kind 上报类型。
+ * @param topic MQTT 目标主题。
+ * @param payload 上报载荷。
+ * @param retain 是否作为 MQTT retained 消息发布。
+ */
 function publishReport(
   kind: "presence" | "info" | "event",
   topic: string,
@@ -592,7 +588,11 @@ function publishReport(
   }
 }
 
-/** 使用 `su -c` 执行仅由本地代码构造的 Android 命令。 */
+/**
+ * 使用 `su -c` 执行仅由本地代码构造的 Android 命令。
+ *
+ * @param command 固定构造的 shell 命令。
+ */
 function runRootCommand(command: string): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile("su", ["-c", command], (error) => {
@@ -602,12 +602,21 @@ function runRootCommand(command: string): Promise<void> {
   });
 }
 
-/** 等待固定时长，不阻塞 Node.js 事件循环。 */
+/**
+ * 等待固定时长，不阻塞 Node.js 事件循环。
+ *
+ * @param milliseconds 等待毫秒数。
+ */
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-/** 使用 `su -c` 读取仅由本地代码构造的 Android 命令输出。 */
+/**
+ * 使用 `su -c` 读取仅由本地代码构造的 Android 命令输出。
+ *
+ * @param command 固定构造的 shell 命令。
+ * @returns 标准输出文本。
+ */
 function readRootCommand(command: string): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -622,7 +631,12 @@ function readRootCommand(command: string): Promise<string> {
   });
 }
 
-/** 为本地生成的路径添加 POSIX shell 单引号。 */
+/**
+ * 为本地生成的路径添加 POSIX shell 单引号。
+ *
+ * @param value 待转义的字符串。
+ * @returns 安全单引号包裹的字符串。
+ */
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
@@ -655,7 +669,11 @@ async function ensureAutoJsAccessibilityService(): Promise<void> {
   }
 }
 
-/** 将设备事件按配置防抖后发布。 */
+/**
+ * 将设备事件按配置防抖后发布。
+ *
+ * @param value 观察脚本写入的原始事件对象。
+ */
 function publishEvent(value: unknown): void {
   if (!isRecord(value) || typeof value.type !== "string") return;
   const allowedTypes = ["battery", "network", "sms", "notification"] as const;
@@ -753,12 +771,21 @@ async function applyObserverConfig(): Promise<void> {
   }, 1000);
 }
 
-/** 返回单个任务结果的本地 outbox 文件。 */
+/**
+ * 返回单个任务结果的本地 outbox 文件路径。
+ *
+ * @param taskId 任务唯一标识。
+ * @returns outbox JSON 文件路径。
+ */
 function resultOutboxPath(taskId: string): string {
   return path.join(resultOutboxDirectory, `${taskId}.json`);
 }
 
-/** 在任何网络发送之前原子保存任务终态。 */
+/**
+ * 在任何网络发送之前原子保存任务终态。
+ *
+ * @param entry 待持久化的任务结果记录。
+ */
 function persistTaskResult(entry: TaskResultOutboxEntry): void {
   fs.mkdirSync(resultOutboxDirectory, { recursive: true });
   const targetPath = resultOutboxPath(entry.result.taskId);
@@ -767,17 +794,31 @@ function persistTaskResult(entry: TaskResultOutboxEntry): void {
   fs.renameSync(temporaryPath, targetPath);
 }
 
-/** 删除已经被至少一个可信通道确认的任务结果。 */
+/**
+ * 删除已经被至少一个可信通道确认的任务结果。
+ *
+ * @param taskId 已送达的任务 ID。
+ */
 function removePersistedTaskResult(taskId: string): void {
   fs.rmSync(resultOutboxPath(taskId), { force: true });
 }
 
-/** 通过 MQTT QoS 1 发布并等待 Broker PUBACK。 */
+/**
+ * 通过 MQTT QoS 1 发布任务结果并等待 Broker PUBACK。
+ *
+ * @param result 标准任务终态载荷。
+ */
 function publishTaskResultMqtt(result: DeviceTaskResult): Promise<void> {
   return publishMqttWithAck(resultsTopic, result, false);
 }
 
-/** 通过 MQTT QoS 配置发布任意可信载荷并等待 PUBACK。 */
+/**
+ * 通过 MQTT QoS 配置发布任意可信载荷并等待 PUBACK。
+ *
+ * @param topic MQTT 主题。
+ * @param payload 待序列化载荷。
+ * @param retain 是否保留消息。
+ */
 function publishMqttWithAck(
   topic: string,
   payload: unknown,
@@ -798,7 +839,12 @@ function publishMqttWithAck(
   });
 }
 
-/** 通过固定 MQTT QoS 1 发布独立健康遥测并等待 PUBACK。 */
+/**
+ * 通过固定 MQTT QoS 1 发布独立健康遥测并等待 PUBACK。
+ *
+ * @param topic 遥测主题。
+ * @param payload 遥测载荷。
+ */
 function publishPhoneHealthMqtt(
   topic: string,
   payload: unknown,
@@ -824,7 +870,11 @@ const phoneHealthReporter = new PhoneHealthReporter(
   publishPhoneHealthMqtt,
 );
 
-/** 通过带设备令牌的 HTTP callback 发送任务结果。 */
+/**
+ * 通过带设备令牌的 HTTP callback 发送任务结果。
+ *
+ * @param entry outbox 中的任务结果条目。
+ */
 async function postTaskResult(entry: TaskResultOutboxEntry): Promise<void> {
   if (!entry.callbackUrl || !reportToken || !config.report.httpBaseUrl) {
     throw new Error("Authenticated HTTP callback is not configured");
@@ -854,7 +904,11 @@ async function postTaskResult(entry: TaskResultOutboxEntry): Promise<void> {
   }
 }
 
-/** Deliver through MQTT, but require HTTP authority whenever callbackUrl exists. */
+/**
+ * Deliver through MQTT, but require HTTP authority whenever callbackUrl exists.
+ *
+ * @param entry 待投递的任务结果条目。
+ */
 async function deliverTaskResult(entry: TaskResultOutboxEntry): Promise<void> {
   const taskId = entry.result.taskId;
   if (deliveringResultIds.has(taskId)) return;
@@ -876,7 +930,12 @@ async function deliverTaskResult(entry: TaskResultOutboxEntry): Promise<void> {
   }
 }
 
-/** 从本地 outbox 读取一条由本进程生成的结果。 */
+/**
+ * 从本地 outbox 读取一条由本进程生成的结果。
+ *
+ * @param filePath outbox 文件路径。
+ * @returns 已校验的 outbox 条目。
+ */
 function readTaskResultOutboxEntry(filePath: string): TaskResultOutboxEntry {
   const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
   if (
@@ -914,7 +973,16 @@ async function replayTaskResultOutbox(): Promise<void> {
   }
 }
 
-/** 构造、持久化并异步投递统一任务结果。 */
+/**
+ * 构造、持久化并异步投递统一任务结果。
+ *
+ * @param request 原始任务请求。
+ * @param startedAt 任务启动时间戳。
+ * @param status 任务终态。
+ * @param code 稳定结果码。
+ * @param message 结果说明。
+ * @param data 可选业务结果载荷。
+ */
 function publishTaskResult(
   request: DeviceTaskRequest,
   startedAt: number,
@@ -947,7 +1015,12 @@ function publishTaskResult(
   void deliverTaskResult(entry);
 }
 
-/** 从脚本结果文件中解析统一字段。 */
+/**
+ * 从脚本结果文件中解析统一字段。
+ *
+ * @param content AutoJS 脚本输出的结果 JSON 字符串。
+ * @returns 标准化的结果对象。
+ */
 function parseResultFile(content: string): ScriptResultFile {
   const parsed: unknown = JSON.parse(content);
   if (!isRecord(parsed)) throw new Error("Result file must contain an object");
@@ -975,198 +1048,10 @@ function parseResultFile(content: string): ScriptResultFile {
   };
 }
 
-/** 从策略异常中提取不含路径和文案的稳定错误码。 */
-function tikTokPolicyError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  const code = message.split(":", 1)[0];
-  return /^[A-Z0-9_]{3,80}$/.test(code) ? code : "INVALID_TIKTOK_PARAMS";
-}
-
-/** 从网络门禁异常中提取不包含地址信息的稳定错误码。 */
-function tikTokNetworkPolicyError(error: unknown): string {
-  return error instanceof TikTokNetworkPolicyError
-    ? error.code
-    : "TIKTOK_NETWORK_PROBE_FAILED";
-}
-
-/**
- * Remove private account, material paths and captions from a script result.
- * @param value Original script result.
- * @param prepared Bound publication whose persisted proof may be exposed.
- * @returns Sanitized status, links and optional validated post settings.
- */
-function sanitizeTikTokResult(value: unknown, prepared?: PreparedTikTokTask): unknown {
-  if (!isRecord(value)) return value;
-  const account = isRecord(value.account) ? value.account : {};
-  const media = isRecord(value.media) ? value.media : {};
-  const post = isRecord(value.post) ? value.post : {};
-  const record = prepared?.ledger.get(prepared.request.publicationId);
-  return {
-    contractVersion: value.contractVersion,
-    action: value.action,
-    publicationId: value.publicationId,
-    phase: value.phase,
-    outcome: value.outcome,
-    published: value.published === true,
-    retrySafe: value.retrySafe === true,
-    nextAction: value.nextAction,
-    account: {
-      verified: account.verified === true,
-      matched:
-        account.matched === undefined
-          ? account.verified === true
-          : account.matched === true,
-    },
-    media: {
-      kind: media.kind,
-      size: media.size,
-      metadata: media.metadata,
-    },
-    post: {
-      shareUrl: post.shareUrl,
-      canonicalUrl: post.canonicalUrl,
-      postId: post.postId,
-      postType: post.postType,
-      verified: post.verified === true,
-    },
-    warnings: Array.isArray(value.warnings) ? value.warnings : [],
-    error: value.error ?? null,
-    success: value.success === true,
-    postUrl: value.postUrl,
-    mediaType: value.mediaType,
-    ...tikTokPostSettingsSummary(record),
-    ...tikTokCreativeEvidenceSummary(record),
-    ...(record?.postSettings ? {
-      phase: record.phase,
-      outcome: record.outcome,
-      published: ["POST_CONFIRMED", "LINK_CONFIRMED"].includes(record.phase),
-      success: record.outcome === "SUCCESS",
-      retrySafe: record.outcome !== "PUBLISH_OUTCOME_UNKNOWN" &&
-        !["COMMITTING", "SUBMITTED", "POST_CONFIRMED", "LINK_CONFIRMED"].includes(record.phase),
-      nextAction: record.phase === "LINK_CONFIRMED" ? "none" :
-        record.outcome === "PUBLISH_OUTCOME_UNKNOWN" ||
-        ["COMMITTING", "SUBMITTED", "POST_CONFIRMED"].includes(record.phase) ? "recover" : "publish",
-    } : {}),
-  };
-}
-
-/** 将私有 TikTok 发布记录转换为可安全回传的结构化结果。 */
-function tikTokPublicationResult(prepared: PreparedTikTokTask): unknown {
-  const record =
-    prepared.ledger.get(prepared.request.publicationId) ?? prepared.publication;
-  if (!record) {
-    return {
-      contractVersion: 2,
-      action: prepared.request.action,
-      publicationId: prepared.request.publicationId,
-      phase: "PREFLIGHT",
-      outcome: "READY",
-      published: false,
-      retrySafe: true,
-      nextAction: "publish",
-    };
-  }
-  const committed = [
-    "COMMITTING",
-    "SUBMITTED",
-    "POST_CONFIRMED",
-    "LINK_CONFIRMED",
-  ].includes(record.phase);
-  const uncertain = record.outcome === "PUBLISH_OUTCOME_UNKNOWN";
-  const published = ["POST_CONFIRMED", "LINK_CONFIRMED"].includes(record.phase);
-  const canonicalUrl = record.canonicalUrl || record.postUrl || "";
-  return {
-    contractVersion: 2,
-    action: prepared.request.action,
-    publicationId: record.publicationId,
-    phase: record.phase,
-    outcome: record.outcome,
-    published,
-    retrySafe: !committed && !uncertain,
-    nextAction:
-      record.phase === "LINK_CONFIRMED"
-        ? "none"
-        : committed || uncertain
-          ? "recover"
-          : "publish",
-    account: {
-      verified: record.account !== "LEGACY_UNVERIFIED",
-      matched: record.account !== "LEGACY_UNVERIFIED",
-    },
-    media: {
-      kind: record.media.kind,
-      size: record.media.size,
-    },
-    post: {
-      shareUrl: record.shareUrl || canonicalUrl,
-      canonicalUrl,
-      postId: record.postId || "",
-      postType: record.media.kind === "image" ? "photo" : "video",
-      verified: record.phase === "LINK_CONFIRMED",
-    },
-    error: record.errorCode
-      ? {
-          code: record.errorCode,
-          message: "TikTok publication requires attention",
-        }
-      : null,
-    success: record.phase === "LINK_CONFIRMED",
-    postUrl: canonicalUrl,
-    mediaType: record.media.kind,
-    ...tikTokPostSettingsSummary(record),
-    ...tikTokCreativeEvidenceSummary(record),
-  };
-}
-
-/** 将无需启动 AutoJS 的 TikTok 查询或幂等命中直接完成。 */
-function completePreparedTikTokTask(
-  request: DeviceTaskRequest,
-  prepared: PreparedTikTokTask,
-  startedAt: number,
-): void {
-  const cached = prepared.decision === "CACHED";
-  publishTaskResult(
-    request,
-    startedAt,
-    "SUCCESS",
-    cached ? "POST_ALREADY_CONFIRMED" : "PUBLICATION_STATUS",
-    cached
-      ? "TikTok publication was already completed; no new post was created"
-      : "TikTok publication status loaded from the private device ledger",
-    tikTokPublicationResult(prepared),
-  );
-  queuedTaskIds.delete(request.taskId);
-  clearTaskStarting(request.taskId);
-  setTimeout(processNextTask, 100);
-}
-
-/** 将 TikTok 执行失败写入私有账本；账本故障不覆盖原任务结果。 */
-function recordTikTokFailure(
-  prepared: PreparedTikTokTask | undefined,
-  code: string,
-  published = false,
-): void {
-  if (!prepared?.publication) return;
-  try {
-    applyTikTokScriptResult(prepared, {
-      contractVersion: 2,
-      publicationId: prepared.request.publicationId,
-      code,
-      published,
-    });
-  } catch (error) {
-    console.warn(
-      "[TikTok] Failed to update the private publication ledger",
-      error,
-    );
-  }
-}
-
 /** 清理当前任务、恢复输入法并在完成后调度下一项。 */
 async function cleanupActiveTask(): Promise<void> {
   const current = activeTask;
   if (!current) return;
-  current.commitReviewAbort?.abort();
   if (current.cleanupPromise) return current.cleanupPromise;
   if (current.timeoutTimer) clearTimeout(current.timeoutTimer);
   clearInterval(current.pollInterval);
@@ -1196,7 +1081,7 @@ async function cleanupActiveTask(): Promise<void> {
     setTimeout(processNextTask, 100);
   })().catch((error) => {
     console.error(
-      "[TikTok] Input method restore failed; restarting client before another task",
+      "[IME] Input method restore failed; restarting client before another task",
       error,
     );
     setTimeout(() => process.exit(1), 250);
@@ -1204,29 +1089,39 @@ async function cleanupActiveTask(): Promise<void> {
   return current.cleanupPromise;
 }
 
-/** 通过一个独立 AutoJS6 控制引擎停止指定任务脚本。 */
-async function stopActiveTaskEngine(current: ActiveTask): Promise<boolean> {
+/**
+ * 通过一个独立 AutoJS6 控制引擎停止指定任务脚本。
+ *
+ * @param tempFilePath 正在运行的 AutoJS 任务脚本路径。
+ * @param engineStopScriptPath 停止器脚本目标路径。
+ * @param engineStopResultPath 停止器结果路径。
+ * @param taskId 任务唯一标识。
+ * @returns 成功定位并停止单个引擎时返回 true。
+ */
+async function stopAutoJsEngineByPath(
+  tempFilePath: string,
+  engineStopScriptPath: string,
+  engineStopResultPath: string,
+  taskId: string,
+): Promise<boolean> {
   const localStopPath = path.join(
     sourceDirectory,
-    `local_autojs_stop_${current.request.taskId}.js`,
+    `local_autojs_stop_${taskId}.js`,
   );
   fs.writeFileSync(
     localStopPath,
-    buildAutoJsEngineStopScript(
-      current.tempFilePath,
-      current.engineStopResultPath,
-    ),
+    buildAutoJsEngineStopScript(tempFilePath, engineStopResultPath),
     "utf8",
   );
   try {
     await ensureAutoJsAccessibilityService();
     await runRootCommand(
-      `rm -f ${shellQuote(current.engineStopResultPath)} && cp ${shellQuote(localStopPath)} ${shellQuote(current.engineStopScriptPath)} && chmod 600 ${shellQuote(current.engineStopScriptPath)} && rm -f ${shellQuote(localStopPath)} && am start -n ${autojsPackageName}/org.autojs.autojs.external.open.RunIntentActivity -d file://${current.engineStopScriptPath} -t text/javascript`,
+      `rm -f ${shellQuote(engineStopResultPath)} && cp ${shellQuote(localStopPath)} ${shellQuote(engineStopScriptPath)} && chmod 600 ${shellQuote(engineStopScriptPath)} && rm -f ${shellQuote(localStopPath)} && am start -n ${autojsPackageName}/org.autojs.autojs.external.open.RunIntentActivity -d file://${engineStopScriptPath} -t text/javascript`,
     );
     for (let attempt = 0; attempt < 25; attempt += 1) {
-      if (fs.existsSync(current.engineStopResultPath)) {
+      if (fs.existsSync(engineStopResultPath)) {
         const result = parseAutoJsEngineStopResult(
-          fs.readFileSync(current.engineStopResultPath, "utf8"),
+          fs.readFileSync(engineStopResultPath, "utf8"),
         );
         return result.stopped && result.matchedEngines === 1;
       }
@@ -1240,17 +1135,30 @@ async function stopActiveTaskEngine(current: ActiveTask): Promise<boolean> {
 
 /**
  * 优先停止指定任务引擎；失败时才终止 AutoJS6 整包并恢复无障碍。
+ *
+ * @param current 当前活动 AutoJS 任务。
+ * @param allowPackageFallback 定向停止失败时是否允许 force-stop 整包。
+ * @returns 确认已终止时返回 true。
  */
 async function terminateActiveTask(
   current: ActiveTask,
   allowPackageFallback = true,
 ): Promise<boolean> {
   try {
-    if (await stopActiveTaskEngine(current)) {
+    if (
+      await stopAutoJsEngineByPath(
+        current.tempFilePath,
+        current.engineStopScriptPath,
+        current.engineStopResultPath,
+        current.request.taskId,
+      )
+    ) {
       console.log(`[TASK] Stopped task engine ${current.request.taskId}`);
       return true;
     }
-    console.warn(`[TASK] Target engine was not stopped ${current.request.taskId}`);
+    console.warn(
+      `[TASK] Target engine was not stopped ${current.request.taskId}`,
+    );
   } catch (error) {
     console.warn(
       `[TASK] Target engine stop failed ${current.request.taskId}`,
@@ -1287,7 +1195,11 @@ async function terminateActiveTask(
   }
 }
 
-/** 终止超过本机执行时限的运行中任务。 */
+/**
+ * 终止超过本机执行时限的运行中任务。
+ *
+ * @param current 超时的活动任务。
+ */
 async function timeoutActiveTask(current: ActiveTask): Promise<void> {
   if (activeTask !== current) return;
   if (!(await terminateActiveTask(current))) {
@@ -1298,41 +1210,30 @@ async function timeoutActiveTask(current: ActiveTask): Promise<void> {
     return;
   }
   if (activeTask !== current) return;
-  recordTikTokFailure(
-    current.tiktok,
-    current.sideEffectCommitted ? "PUBLISH_OUTCOME_UNKNOWN" : "TASK_TIMEOUT",
-  );
   publishTaskResult(
     current.request,
     current.startedAt,
     "TIMEOUT",
-    current.sideEffectCommitted ? "PUBLISH_OUTCOME_UNKNOWN" : "TASK_TIMEOUT",
+    current.sideEffectCommitted ? "SIDE_EFFECT_OUTCOME_UNKNOWN" : "TASK_TIMEOUT",
     current.sideEffectCommitted
-      ? "TikTok publish crossed the commit boundary before timing out; do not retry publish"
+      ? "Task crossed the commit boundary before timing out; inspect outcome before retrying"
       : `Script exceeded ${Math.max(0, current.deadlineAt - current.startedAt)}ms and was terminated`,
     current.sideEffectCommitted
-      ? current.tiktok
-        ? tikTokPublicationResult(current.tiktok)
-        : {
-            contractVersion: 2,
-            action: "publish",
-            publicationId:
-              typeof current.request.params.publicationId === "string"
-                ? current.request.params.publicationId
-                : current.request.taskId,
-            phase: current.checkpointPhase || "COMMITTING",
-            outcome: "UNKNOWN",
-            published: false,
-            retrySafe: false,
-            nextAction: "recover",
-          }
+      ? {
+          phase: current.checkpointPhase || "COMMITTING",
+          retrySafe: false,
+        }
       : null,
   );
   await cleanupActiveTask();
   setTimeout(() => void applyObserverConfig(), 2000);
 }
 
-/** 根据剩余截止时间为运行中任务安装超时定时器。 */
+/**
+ * 根据剩余截止时间为运行中任务安装超时定时器。
+ *
+ * @param current 当前活动任务。
+ */
 function scheduleActiveTaskTimeout(current: ActiveTask): void {
   if (current.timeoutTimer) clearTimeout(current.timeoutTimer);
   current.timeoutTimer = setTimeout(
@@ -1341,8 +1242,26 @@ function scheduleActiveTaskTimeout(current: ActiveTask): void {
   );
 }
 
-/** 显式中断当前任务并让不低于其优先级的新任务优先执行。 */
+/**
+ * 显式中断当前任务并让不低于其优先级的新任务优先执行。
+ *
+ * @param incoming 要求抢占的新任务请求。
+ */
 async function preemptActiveTask(incoming: DeviceTaskRequest): Promise<void> {
+  if (activeClientTask) {
+    if (
+      canPreemptRunning(
+        incoming,
+        activeClientTask.request,
+        activeClientTask.sideEffectCommitted,
+      )
+    ) {
+      activeClientTask.cancelReason = "PREEMPTED_BY_TASK";
+      activeClientTask.preemptedByTaskId = incoming.taskId;
+      activeClientTask.abort.abort();
+    }
+    return;
+  }
   const current = activeTask;
   if (!current) return;
   if (!current.launched) return;
@@ -1352,7 +1271,7 @@ async function preemptActiveTask(incoming: DeviceTaskRequest): Promise<void> {
     canPreemptRunning(incoming, current.request, false)
   ) {
     console.warn(
-      `[TASK] Deferred preemption of ${current.request.taskId}; TikTok publish is past the commit boundary`,
+      `[TASK] Deferred preemption of ${current.request.taskId}; task is past the commit boundary`,
     );
     return;
   }
@@ -1369,7 +1288,6 @@ async function preemptActiveTask(incoming: DeviceTaskRequest): Promise<void> {
     return;
   }
   if (activeTask !== current) return;
-  recordTikTokFailure(current.tiktok, "PREEMPTED_BY_TASK");
   publishTaskResult(
     current.request,
     current.startedAt,
@@ -1382,7 +1300,11 @@ async function preemptActiveTask(incoming: DeviceTaskRequest): Promise<void> {
   setTimeout(() => void applyObserverConfig(), 2000);
 }
 
-/** Cancel one queued or running task after a trusted MQTT control command. */
+/**
+ * Cancel one queued or running task after a trusted MQTT control command.
+ *
+ * @param value 任务控制主题收到的原始载荷。
+ */
 async function handleTaskControl(value: unknown): Promise<void> {
   let command;
   try {
@@ -1414,8 +1336,10 @@ async function handleTaskControl(value: unknown): Promise<void> {
     return;
   }
 
-  if (iphPreviewOperation?.taskId === command.taskId) {
-    iphPreviewOperation.abort.abort();
+  if (activeClientTask?.request.taskId === command.taskId) {
+    activeClientTask.cancelReason = "OPERATOR_CANCELLED";
+    activeClientTask.controlCommandId = command.commandId;
+    activeClientTask.abort.abort();
     return;
   }
 
@@ -1442,9 +1366,8 @@ async function handleTaskControl(value: unknown): Promise<void> {
   }
   if (activeTask !== current) return;
   const resultCode = current.sideEffectCommitted
-    ? "PUBLISH_OUTCOME_UNKNOWN"
+    ? "SIDE_EFFECT_OUTCOME_UNKNOWN"
     : "OPERATOR_CANCELLED";
-  recordTikTokFailure(current.tiktok, resultCode, current.sideEffectCommitted);
   publishTaskResult(
     current.request,
     current.startedAt,
@@ -1462,7 +1385,11 @@ async function handleTaskControl(value: unknown): Promise<void> {
   setTimeout(() => void applyObserverConfig(), 2000);
 }
 
-/** 取消部署进入排空态前已经排队但尚未启动的业务任务。 */
+/**
+ * 取消部署进入排空态前已经排队但尚未启动的任务。
+ *
+ * @param deploymentId 触发排空的部署 ID。
+ */
 function cancelQueuedTasksForDeployment(deploymentId: string): void {
   while (taskQueue.length > 0) {
     const queued = taskQueue.shift();
@@ -1480,21 +1407,30 @@ function cancelQueuedTasksForDeployment(deploymentId: string): void {
   publishTaskState();
 }
 
-/** 强制部署时停止当前任务，并确认设备级清理已经完成。 */
+/**
+ * 强制部署时停止当前任务，并确认设备级清理已经完成。
+ *
+ * @param deploymentId 触发强制切换的部署 ID。
+ * @returns 所有活动任务均已停止且输入法恢复干净时返回 true。
+ */
 async function forceStopActiveTaskForDeployment(
   deploymentId: string,
 ): Promise<boolean> {
-  iphPreviewOperation?.abort.abort();
+  if (activeClientTask) {
+    activeClientTask.cancelReason = "FORCED_BY_DEPLOYMENT";
+    activeClientTask.deploymentId = deploymentId;
+    activeClientTask.abort.abort();
+  }
   for (
     let attempt = 0;
-    isStartingTask && !activeTask && attempt < 40;
+    (isStartingTask || activeClientTask) && !activeTask && attempt < 40;
     attempt += 1
   ) {
     await delay(250);
   }
   const current = activeTask;
   if (!current) {
-    if (isStartingTask) return false;
+    if (isStartingTask || activeClientTask) return false;
     try {
       await adbKeyboardManager.recoverOnStartup({
         attempts: 3,
@@ -1514,18 +1450,12 @@ async function forceStopActiveTaskForDeployment(
   }
   if (!(await terminateActiveTask(current))) return false;
   if (activeTask !== current) return activeTask === null;
-  recordTikTokFailure(
-    current.tiktok,
-    current.sideEffectCommitted
-      ? "PUBLISH_OUTCOME_UNKNOWN"
-      : "FORCED_BY_DEPLOYMENT",
-  );
   publishTaskResult(
     current.request,
     current.startedAt,
     "CANCELLED",
     current.sideEffectCommitted
-      ? "PUBLISH_OUTCOME_UNKNOWN"
+      ? "SIDE_EFFECT_OUTCOME_UNKNOWN"
       : "FORCED_BY_DEPLOYMENT",
     `Task was stopped by forced deployment ${deploymentId}`,
     {
@@ -1545,10 +1475,20 @@ async function forceStopActiveTaskForDeployment(
   } catch {
     return false;
   }
-  return activeTask === null && !adbKeyboardManager.hasPendingRecovery();
+  return (
+    activeTask === null &&
+    activeClientTask === null &&
+    !adbKeyboardManager.hasPendingRecovery()
+  );
 }
 
-/** 完成尚未进入执行状态的任务并继续队列。 */
+/**
+ * 完成尚未进入执行状态的任务并继续队列。
+ *
+ * @param request 被拒绝的任务请求。
+ * @param code 拒绝错误码。
+ * @param message 拒绝说明。
+ */
 function rejectQueuedTask(
   request: DeviceTaskRequest,
   code: string,
@@ -1560,34 +1500,49 @@ function rejectQueuedTask(
   setTimeout(processNextTask, 100);
 }
 
-/** 为可信脚本添加固定结果协议包装。 */
+/**
+ * 为可信 AutoJS 脚本添加固定结果协议包装。
+ *
+ * @param taskId 任务唯一标识。
+ * @param scriptId 脚本标识。
+ * @param params 注入脚本的参数对象。
+ * @param scriptBody 原始脚本源码。
+ * @param resultPath 结果文件路径。
+ * @param checkpointPath 检查点文件路径。
+ * @param checkpointAckPath 检查点确认文件路径。
+ * @param deadlineAt 截止时间戳。
+ * @returns 包装后的可执行 AutoJS 脚本。
+ */
 function buildWrappedScript(
-  request: DeviceTaskRequest,
+  taskId: string,
+  scriptId: string,
+  params: Readonly<Record<string, unknown>>,
   scriptBody: string,
   resultPath: string,
   checkpointPath: string,
   checkpointAckPath: string,
   deadlineAt: number,
-  committingReviewTimeoutMs = 0,
 ): string {
-  const paramsLiteral = JSON.stringify(request.params);
+  const paramsLiteral = JSON.stringify(params);
   const trustedBody = scriptBody.replace(
     "__AUTOJS_TASK_PARAMS__",
     paramsLiteral,
   );
+  const wakePrefix =
+    scriptId === "device.screen.lock" ? "" : "device.wakeUp();";
   return `
 var taskResult = "Script execution succeeded";
 var taskStatus = "SUCCESS";
 var taskCode = "OK";
 var taskMessage = "Script execution succeeded";
-var taskId = ${JSON.stringify(request.taskId)};
+var taskId = ${JSON.stringify(taskId)};
 var resPath = ${JSON.stringify(resultPath)};
 var taskCheckpointPath = ${JSON.stringify(checkpointPath)};
 var taskCheckpointAckPath = ${JSON.stringify(checkpointAckPath)};
 var taskDeadlineAt = ${JSON.stringify(deadlineAt)};
-var taskCommittingReviewTimeoutMs = ${JSON.stringify(committingReviewTimeoutMs)};
+var taskCommittingReviewTimeoutMs = 0;
 try {
-  device.wakeUp();
+  ${wakePrefix}
   ${trustedBody}
   var parsedTaskData = null;
   try { parsedTaskData = JSON.parse(String(taskResult)); } catch (_) { parsedTaskData = taskResult; }
@@ -1608,7 +1563,195 @@ try {
 `;
 }
 
-/** 执行一项已经完成协议校验的可信脚本任务。 */
+/**
+ * 供 `kind: "client"` 场景脚本在受控生命周期内调用子 AutoJS6 脚本并等待结果。
+ *
+ * @param scenario 已加载场景脚本描述。
+ * @param clientState 当前客户端任务状态。
+ * @param options 子脚本路径或源码与参数选项。
+ * @returns AutoJS6 子脚本执行结果。
+ */
+async function runScenarioAutoJsSubScript(
+  scenario: LoadedScenarioScript,
+  clientState: ActiveClientTask,
+  options: ScenarioAutoJsRunOptions | string,
+): Promise<ScenarioScriptExecutionResult> {
+  const normalized: ScenarioAutoJsRunOptions =
+    typeof options === "string" ? { entryFile: options } : options;
+  const scriptBody =
+    typeof normalized.entryFile === "string"
+      ? readScenarioBundleTextFile(
+          scenario.bundleDirectory,
+          normalized.entryFile,
+          scenario.manifest,
+        )
+      : typeof normalized.scriptBody === "string"
+        ? normalized.scriptBody
+        : "";
+  if (!scriptBody.trim()) {
+    throw new Error("SCENARIO_AUTOJS_SCRIPT_EMPTY");
+  }
+  const runId = `${clientState.request.taskId}_s${++subScriptSequence}`;
+  const remainingMs = Math.max(1000, clientState.deadlineAt - Date.now());
+  const subTimeoutMs = normalized.timeoutMs
+    ? Math.max(1000, Math.min(normalized.timeoutMs, remainingMs))
+    : remainingMs;
+  const subDeadlineAt = Date.now() + subTimeoutMs;
+
+  const resultPath = path.join(
+    tempScriptDirectory,
+    `autojs_res_${runId}.json`,
+  );
+  const checkpointPath = path.join(
+    tempScriptDirectory,
+    `autojs_checkpoint_${runId}.json`,
+  );
+  const checkpointAckPath = path.join(
+    tempScriptDirectory,
+    `autojs_checkpoint_${runId}.ack`,
+  );
+  const engineStopScriptPath = path.join(
+    tempScriptDirectory,
+    `autojs_stop_${runId}.js`,
+  );
+  const engineStopResultPath = path.join(
+    tempScriptDirectory,
+    `autojs_stop_${runId}.json`,
+  );
+  const targetPath = path.join(
+    tempScriptDirectory,
+    `autojs_task_${runId}.js`,
+  );
+  const localPath = path.join(sourceDirectory, `local_autojs_task_${runId}.js`);
+
+  await ensureAutoJsAccessibilityService();
+  fs.writeFileSync(
+    localPath,
+    buildWrappedScript(
+      clientState.request.taskId,
+      clientState.request.scriptId,
+      normalized.params ?? clientState.request.params,
+      scriptBody,
+      resultPath,
+      checkpointPath,
+      checkpointAckPath,
+      subDeadlineAt,
+    ),
+    "utf8",
+  );
+  await runRootCommand(
+    `rm -f ${shellQuote(resultPath)} ${shellQuote(checkpointPath)} ${shellQuote(checkpointAckPath)} && cp ${shellQuote(localPath)} ${shellQuote(targetPath)} && chmod 600 ${shellQuote(targetPath)} && rm -f ${shellQuote(localPath)}`,
+  );
+
+  try {
+    await runRootCommand(
+      `am start -n ${autojsPackageName}/org.autojs.autojs.external.open.RunIntentActivity -d file://${targetPath} -t text/javascript`,
+    );
+    let lastAckedPhase = "";
+    let firstResultSeenAt = 0;
+
+    while (true) {
+      if (clientState.abort.signal.aborted || Date.now() >= subDeadlineAt) {
+        const stopped = await stopAutoJsEngineByPath(
+          targetPath,
+          engineStopScriptPath,
+          engineStopResultPath,
+          runId,
+        ).catch(() => false);
+        if (!stopped) {
+          await runRootCommand(`am force-stop ${autojsPackageName}`).catch(
+            () => undefined,
+          );
+          await delay(300);
+          await ensureAutoJsAccessibilityService().catch(() => undefined);
+        }
+        return clientState.abort.signal.aborted
+          ? {
+              status: "CANCELLED",
+              code: clientState.cancelReason || "OPERATOR_CANCELLED",
+              message: "Scenario AutoJS script cancelled",
+              data: null,
+            }
+          : {
+              status: "TIMEOUT",
+              code: "TASK_TIMEOUT",
+              message: "Scenario AutoJS script timed out",
+              data: null,
+            };
+      }
+
+      if (fs.existsSync(checkpointPath)) {
+        try {
+          const checkpoint: unknown = JSON.parse(
+            fs.readFileSync(checkpointPath, "utf8"),
+          );
+          if (
+            isRecord(checkpoint) &&
+            typeof checkpoint.phase === "string" &&
+            checkpoint.phase !== lastAckedPhase
+          ) {
+            clientState.checkpointPhase = checkpoint.phase;
+            if (
+              checkpoint.sideEffectCommitted === true ||
+              checkpoint.phase === "COMMITTING" ||
+              checkpoint.phase === "SUBMITTED"
+            ) {
+              clientState.sideEffectCommitted = true;
+            }
+            const allowAck = normalized.onCheckpoint
+              ? (await normalized.onCheckpoint(checkpoint)) !== false
+              : true;
+            if (allowAck && !clientState.abort.signal.aborted) {
+              fs.writeFileSync(checkpointAckPath, checkpoint.phase, "utf8");
+              lastAckedPhase = checkpoint.phase;
+            }
+          }
+        } catch {
+          // 忽略写入过程中的半包 checkpoint。
+        }
+      }
+
+      if (fs.existsSync(resultPath)) {
+        if (!firstResultSeenAt) firstResultSeenAt = Date.now();
+        try {
+          return parseResultFile(fs.readFileSync(resultPath, "utf8"));
+        } catch (error) {
+          if (Date.now() - firstResultSeenAt >= 3000) {
+            return {
+              status: "FAILURE",
+              code: "RESULT_PARSE_FAILED",
+              message: error instanceof Error ? error.message : String(error),
+              data: null,
+            };
+          }
+        }
+      }
+
+      await delay(config.tasks.resultPollIntervalMs);
+    }
+  } finally {
+    for (const filePath of [
+      localPath,
+      targetPath,
+      resultPath,
+      checkpointPath,
+      checkpointAckPath,
+      engineStopScriptPath,
+      engineStopResultPath,
+    ]) {
+      await runRootCommand(`rm -f ${shellQuote(filePath)}`).catch(
+        () => undefined,
+      );
+    }
+  }
+}
+
+/**
+ * 执行一项已经完成协议校验的可信脚本任务。
+ *
+ * @param request 已出队的设备任务请求。
+ * @param enqueuedAt 入队时间戳。
+ */
 async function executeTask(
   request: DeviceTaskRequest,
   enqueuedAt: number,
@@ -1682,69 +1825,6 @@ async function executeTask(
     return;
   }
 
-  if (request.scriptId === "iph-order.preview") {
-    if (request.preemptRunning || opsSessionManager.isActive() || remoteSessionPeer?.isActive()) {
-      rejectQueuedTask(request, "IPH_PREVIEW_CONTROL_BUSY", "Preview cannot preempt or share a device control session");
-      return;
-    }
-    const startedAt = Date.now();
-    const abort = new AbortController();
-    iphPreviewOperation = { taskId: request.taskId, abort };
-    try {
-      publishTaskState();
-      const result = await runIphOrderPreview(request.params, Math.min(remainingTaskMs, config.tasks.maxTimeoutMs, request.expiresAt - Date.now()), sharedStateDirectory, abort.signal);
-      publishTaskResult(request, startedAt, result.status, result.code, result.message, result.data);
-    } catch {
-      publishTaskResult(request, startedAt, "FAILURE", "IPH_PREVIEW_FAILED", "Checkout preview stopped; do not retry automatically");
-    } finally {
-      iphPreviewOperation = null;
-      queuedTaskIds.delete(request.taskId);
-      clearTaskStarting(request.taskId);
-      setTimeout(processNextTask, 100);
-    }
-    return;
-  }
-
-  if (request.scriptId === "iph-order.preflight") {
-    const startedAt = Date.now();
-    try {
-      const result = await runIphOrderPreflight(Math.min(
-        remainingTaskMs,
-        definition.maxTimeoutMs,
-        config.tasks.maxTimeoutMs,
-        request.expiresAt - Date.now(),
-      ));
-      publishTaskResult(request, startedAt, result.status, result.code, result.message, result.data);
-    } catch {
-      publishTaskResult(request, startedAt, "FAILURE", "IPH_PREFLIGHT_FAILED", "iPhone preflight failed");
-    } finally {
-      queuedTaskIds.delete(request.taskId);
-      clearTaskStarting(request.taskId);
-      setTimeout(processNextTask, 100);
-    }
-    return;
-  }
-
-  if (definition.kind === "client") {
-    const startedAt = Date.now();
-    const result =
-      request.scriptId === "device.network.routing.apply"
-        ? await networkRoutingManager.apply(request.params)
-        : await networkRoutingManager.disable(request.params);
-    publishTaskResult(
-      request,
-      startedAt,
-      result.status,
-      result.code,
-      result.message,
-      result.data,
-    );
-    queuedTaskIds.delete(request.taskId);
-    clearTaskStarting(request.taskId);
-    setTimeout(processNextTask, 100);
-    return;
-  }
-
   const startedAt = Date.now();
   const timeoutMs = Math.max(
     1000,
@@ -1755,6 +1835,174 @@ async function executeTask(
       request.expiresAt - Date.now(),
     ),
   );
+
+  if (definition.kind === "client") {
+    if (
+      request.scriptId === "device.network.routing.apply" ||
+      request.scriptId === "device.network.routing.disable"
+    ) {
+      const result =
+        request.scriptId === "device.network.routing.apply"
+          ? await networkRoutingManager.apply(request.params)
+          : await networkRoutingManager.disable(request.params);
+      publishTaskResult(
+        request,
+        startedAt,
+        result.status,
+        result.code,
+        result.message,
+        result.data,
+      );
+      queuedTaskIds.delete(request.taskId);
+      clearTaskStarting(request.taskId);
+      setTimeout(processNextTask, 100);
+      return;
+    }
+
+    const scenarioScript = getActiveScenarioScript(request.scriptId);
+    if (!scenarioScript) {
+      rejectQueuedTask(
+        request,
+        "SCRIPT_NOT_ALLOWED",
+        `Scenario script is not active: ${request.scriptId}`,
+      );
+      return;
+    }
+
+    const abort = new AbortController();
+    const clientState: ActiveClientTask = {
+      request,
+      enqueuedAt,
+      startedAt,
+      deadlineAt: startedAt + timeoutMs,
+      sideEffectCommitted: false,
+      checkpointPhase: "",
+      abort,
+    };
+    activeClientTask = clientState;
+    clearTaskStarting(request.taskId);
+    const timeoutHandle = setTimeout(() => {
+      if (activeClientTask === clientState && !clientState.cancelReason) {
+        clientState.cancelReason = "TASK_TIMEOUT";
+        clientState.abort.abort();
+      }
+    }, timeoutMs);
+
+    try {
+      const result = await executeActiveScenarioClientTask(request.scriptId, {
+        taskId: request.taskId,
+        deviceId,
+        scriptId: request.scriptId,
+        traceId: request.traceId,
+        params: request.params,
+        timeoutMs,
+        stateDirectory,
+        sharedStateDirectory,
+        bundleDirectory: scenarioScript.bundleDirectory,
+        config: rawConfig,
+        signal: abort.signal,
+        reportCheckpoint: (checkpoint) => {
+          if (typeof checkpoint.phase === "string") {
+            clientState.checkpointPhase = checkpoint.phase;
+          }
+          if (
+            checkpoint.sideEffectCommitted === true ||
+            checkpoint.phase === "COMMITTING" ||
+            checkpoint.phase === "SUBMITTED"
+          ) {
+            clientState.sideEffectCommitted = true;
+          }
+        },
+        runAutoJsScript: (runOptions) =>
+          runScenarioAutoJsSubScript(scenarioScript, clientState, runOptions),
+      });
+
+      if (clientState.cancelReason === "TASK_TIMEOUT") {
+        publishTaskResult(
+          request,
+          startedAt,
+          "TIMEOUT",
+          clientState.sideEffectCommitted
+            ? "SIDE_EFFECT_OUTCOME_UNKNOWN"
+            : "TASK_TIMEOUT",
+          `Scenario task exceeded ${timeoutMs}ms`,
+          result.data,
+        );
+      } else if (clientState.cancelReason === "PREEMPTED_BY_TASK") {
+        publishTaskResult(
+          request,
+          startedAt,
+          "CANCELLED",
+          "PREEMPTED_BY_TASK",
+          `Task was preempted by ${clientState.preemptedByTaskId || "incoming task"}`,
+          { preemptedByTaskId: clientState.preemptedByTaskId },
+        );
+      } else if (clientState.cancelReason === "FORCED_BY_DEPLOYMENT") {
+        publishTaskResult(
+          request,
+          startedAt,
+          "CANCELLED",
+          clientState.sideEffectCommitted
+            ? "SIDE_EFFECT_OUTCOME_UNKNOWN"
+            : "FORCED_BY_DEPLOYMENT",
+          `Task was stopped by forced deployment ${clientState.deploymentId || ""}`.trim(),
+          {
+            deploymentId: clientState.deploymentId,
+            retrySafe: !clientState.sideEffectCommitted,
+          },
+        );
+      } else if (clientState.cancelReason === "OPERATOR_CANCELLED") {
+        publishTaskResult(
+          request,
+          startedAt,
+          "CANCELLED",
+          clientState.sideEffectCommitted
+            ? "SIDE_EFFECT_OUTCOME_UNKNOWN"
+            : "OPERATOR_CANCELLED",
+          "Task was cancelled by an operator",
+          {
+            commandId: clientState.controlCommandId,
+            retrySafe: !clientState.sideEffectCommitted,
+          },
+        );
+      } else {
+        publishTaskResult(
+          request,
+          startedAt,
+          result.status,
+          result.code,
+          result.message,
+          result.data,
+        );
+      }
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const extractedCode = rawMessage.split(":", 1)[0] || "";
+      const code = /^[A-Z0-9_]{3,80}$/.test(extractedCode)
+        ? extractedCode
+        : "SCENARIO_EXECUTION_FAILED";
+      publishTaskResult(request, startedAt, "FAILURE", code, rawMessage);
+    } finally {
+      clearTimeout(timeoutHandle);
+      if (adbKeyboardManager.hasPendingRecovery()) {
+        await adbKeyboardManager.restore().catch((restoreError) => {
+          console.error(
+            "[IME] Input method restore failed after scenario task; restarting client",
+            restoreError,
+          );
+          setTimeout(() => process.exit(1), 250);
+        });
+      }
+      if (activeClientTask === clientState) {
+        activeClientTask = null;
+      }
+      queuedTaskIds.delete(request.taskId);
+      publishTaskState();
+      setTimeout(processNextTask, 100);
+    }
+    return;
+  }
+
   const resultPath = path.join(
     tempScriptDirectory,
     `autojs_res_${request.taskId}.json`,
@@ -1784,149 +2032,6 @@ async function executeTask(
     `local_autojs_task_${request.taskId}.js`,
   );
   const deadlineAt = startedAt + timeoutMs;
-  let tiktok: PreparedTikTokTask | undefined;
-  let adbKeyboardActive = false;
-  let scriptRequest = request;
-
-  if (request.scriptId === "tiktok.post") {
-    try {
-      tiktok = prepareTikTokTask(request.params, config.tiktok, {
-        stateDirectory,
-      });
-      if (!tiktok.scriptParams) {
-        completePreparedTikTokTask(request, tiktok, startedAt);
-        return;
-      }
-      scriptRequest = { ...request, params: tiktok.scriptParams };
-      if (Date.now() >= deadlineAt) {
-        recordTikTokFailure(tiktok, "TASK_EXPIRED_DURING_PREFLIGHT");
-        publishTaskResult(
-          request,
-          startedAt,
-          "TIMEOUT",
-          "TASK_EXPIRED_DURING_PREFLIGHT",
-          "TikTok task expired while validating media and local policy",
-          tikTokPublicationResult(tiktok),
-        );
-        queuedTaskIds.delete(request.taskId);
-        clearTaskStarting(request.taskId);
-        setTimeout(processNextTask, 100);
-        return;
-      }
-    } catch (error) {
-      const code = tikTokPolicyError(error);
-      rejectQueuedTask(
-        request,
-        code,
-        `TikTok task rejected by local policy: ${code}`,
-      );
-      return;
-    }
-  }
-
-  if (tiktok?.scriptParams && tiktok.request.action !== "status") {
-    try {
-      const attestation = await attestTikTokNetwork(
-        config.tiktok.networkPolicy,
-        {
-          readConnectivityState: () =>
-            readRootCommand("dumpsys connectivity | grep 'NetworkAgentInfo'"),
-        },
-      );
-      if (attestation) {
-        console.log(
-          `[TikTok] Network policy passed ipv4=${attestation.ipv4Countries.join(",")} ipv6=${attestation.ipv6.status} durationMs=${attestation.durationMs}`,
-        );
-      }
-    } catch (error) {
-      const code = tikTokNetworkPolicyError(error);
-      recordTikTokFailure(tiktok, code);
-      publishTaskResult(
-        request,
-        startedAt,
-        "REJECTED",
-        code,
-        "TikTok task was blocked by the device network policy",
-        tikTokPublicationResult(tiktok),
-      );
-      queuedTaskIds.delete(request.taskId);
-      clearTaskStarting(request.taskId);
-      setTimeout(processNextTask, 100);
-      return;
-    }
-  }
-
-  if (tiktok?.scriptParams) {
-    try {
-      await runRootCommand(`am force-stop --user 0 ${tikTokPackageName}`);
-    } catch (error) {
-      recordTikTokFailure(tiktok, "TIKTOK_RESET_FAILED");
-      publishTaskResult(
-        request,
-        startedAt,
-        "REJECTED",
-        "TIKTOK_RESET_FAILED",
-        error instanceof Error ? error.message : String(error),
-        tikTokPublicationResult(tiktok),
-      );
-      queuedTaskIds.delete(request.taskId);
-      clearTaskStarting(request.taskId);
-      setTimeout(processNextTask, 100);
-      return;
-    }
-  }
-
-  if (tiktok?.request.action === "publish") {
-    try {
-      adbKeyboardActive = await adbKeyboardManager.activateForPublish(
-        request.taskId,
-      );
-    } catch (error) {
-      const restorePending = adbKeyboardManager.hasPendingRecovery();
-      recordTikTokFailure(tiktok, "ADB_KEYBOARD_PREPARE_FAILED");
-      publishTaskResult(
-        request,
-        startedAt,
-        "REJECTED",
-        "ADB_KEYBOARD_PREPARE_FAILED",
-        error instanceof Error ? error.message : String(error),
-        tikTokPublicationResult(tiktok),
-      );
-      queuedTaskIds.delete(request.taskId);
-      clearTaskStarting(request.taskId);
-      if (restorePending) {
-        console.error(
-          "[TikTok] AdbKeyboard rollback is pending; restarting client",
-        );
-        setTimeout(() => process.exit(1), 250);
-      } else {
-        setTimeout(processNextTask, 100);
-      }
-      return;
-    }
-    if (Date.now() >= deadlineAt) {
-      recordTikTokFailure(tiktok, "TASK_EXPIRED_DURING_IME_PREPARE");
-      publishTaskResult(
-        request,
-        startedAt,
-        "TIMEOUT",
-        "TASK_EXPIRED_DURING_IME_PREPARE",
-        "TikTok task expired while preparing the trusted input method",
-        tikTokPublicationResult(tiktok),
-      );
-      queuedTaskIds.delete(request.taskId);
-      clearTaskStarting(request.taskId);
-      try {
-        if (adbKeyboardActive) await adbKeyboardManager.restore();
-      } catch (error) {
-        console.error("[TikTok] AdbKeyboard restore failed", error);
-        setTimeout(() => process.exit(1), 250);
-        return;
-      }
-      setTimeout(processNextTask, 100);
-      return;
-    }
-  }
 
   try {
     await ensureAutoJsAccessibilityService();
@@ -1934,13 +2039,14 @@ async function executeTask(
     fs.writeFileSync(
       localPath,
       buildWrappedScript(
-        scriptRequest,
+        request.taskId,
+        request.scriptId,
+        request.params,
         scriptBody,
         resultPath,
         checkpointPath,
         checkpointAckPath,
         deadlineAt,
-        tikTokCommitReviewTimeoutMs(config.tiktok, tiktok),
       ),
       "utf8",
     );
@@ -1948,27 +2054,6 @@ async function executeTask(
       `rm -f ${shellQuote(resultPath)} ${shellQuote(checkpointPath)} ${shellQuote(checkpointAckPath)} && cp ${shellQuote(localPath)} ${shellQuote(targetPath)} && chmod 600 ${shellQuote(targetPath)} && rm -f ${shellQuote(localPath)}`,
     );
   } catch (error) {
-    recordTikTokFailure(tiktok, "SCRIPT_PREPARE_FAILED");
-    if (adbKeyboardActive) {
-      try {
-        await adbKeyboardManager.restore();
-        adbKeyboardActive = false;
-      } catch (restoreError) {
-        publishTaskResult(
-          request,
-          startedAt,
-          "FAILURE",
-          "ADB_KEYBOARD_RESTORE_FAILED",
-          "Input method restore failed; the mobile client will restart",
-          tikTokPublicationResult(tiktok as PreparedTikTokTask),
-        );
-        queuedTaskIds.delete(request.taskId);
-        clearTaskStarting(request.taskId);
-        console.error("[TikTok] AdbKeyboard restore failed", restoreError);
-        setTimeout(() => process.exit(1), 250);
-        return;
-      }
-    }
     rejectQueuedTask(
       request,
       "SCRIPT_PREPARE_FAILED",
@@ -1982,73 +2067,29 @@ async function executeTask(
     const current = activeTask;
     if (
       current?.request.taskId === request.taskId &&
-      fs.existsSync(checkpointPath) && !current.checkpointPolling
+      fs.existsSync(checkpointPath) &&
+      !current.checkpointPolling
     ) {
       current.checkpointPolling = true;
       try {
         const checkpoint: unknown = JSON.parse(
           fs.readFileSync(checkpointPath, "utf8"),
         );
-        if (isRecord(checkpoint) && typeof checkpoint.phase === "string" &&
-            !(checkpoint.phase === "COMMITTING" && current.commitReviewRejected)) {
+        if (isRecord(checkpoint) && typeof checkpoint.phase === "string") {
           if (
-            current.tiktok &&
-            checkpoint.publicationId !== current.tiktok.request.publicationId
-          ) {
-            throw new Error("TikTok checkpoint publicationId mismatch");
-          }
-          const checkpointChanged =
-            current.checkpointPhase !== checkpoint.phase;
-          if (checkpoint.phase === "EDITOR_READY") {
-            if (current.tiktok) {
-              applyTikTokPublicationCheckpoint(current.tiktok, {
-                postSettingsEvidence: checkpoint.postSettingsEvidence,
-              });
-              const publication = current.tiktok.ledger.get(current.tiktok.request.publicationId);
-              if (publication?.postSettings && !tikTokPostSettingsSummary(publication).postSettingsEvidence) {
-                throw new Error("POST_SETTINGS_NOT_VERIFIED");
-              }
-            }
-            fs.writeFileSync(checkpointAckPath, checkpoint.phase, "utf8");
-          }
-          if (
+            checkpoint.sideEffectCommitted === true ||
             checkpoint.phase === "COMMITTING" ||
             checkpoint.phase === "SUBMITTED"
           ) {
             current.sideEffectCommitted = true;
-            if (checkpointChanged && current.tiktok) {
-              const baselinePostIds = Array.isArray(checkpoint.baselinePostIds)
-                ? checkpoint.baselinePostIds.filter(
-                    (value): value is string => typeof value === "string",
-                  )
-                : undefined;
-              const baselineTileCount =
-                typeof checkpoint.baselineTileCount === "number"
-                  ? checkpoint.baselineTileCount
-                  : undefined;
-              applyTikTokPublicationCheckpoint(current.tiktok, {
-                baselinePostIds,
-                baselineTileCount,
-                postId:
-                  typeof checkpoint.postId === "string"
-                    ? checkpoint.postId
-                    : undefined,
-                canonicalUrl:
-                  typeof checkpoint.canonicalUrl === "string"
-                    ? checkpoint.canonicalUrl
-                    : undefined,
-                postSettingsEvidence: checkpoint.postSettingsEvidence,
-              });
-              markTikTokPublicationPhase(current.tiktok, checkpoint.phase);
-            }
-            const reviewAccepted = checkpoint.phase !== "COMMITTING" || await reviewTikTokCommittingCheckpoint(current, checkpoint);
-            if (!reviewAccepted || activeTask !== current || current.cleanupPromise) return;
-            fs.writeFileSync(checkpointAckPath, checkpoint.phase, "utf8");
           }
-          current.checkpointPhase = checkpoint.phase;
+          if (current.checkpointPhase !== checkpoint.phase) {
+            fs.writeFileSync(checkpointAckPath, checkpoint.phase, "utf8");
+            current.checkpointPhase = checkpoint.phase;
+          }
         }
       } catch (error) {
-        console.warn(`[TASK] Ignored malformed TikTok checkpoint`, error);
+        console.warn("[TASK] Ignored malformed task checkpoint", error);
       } finally {
         current.checkpointPolling = false;
       }
@@ -2057,14 +2098,13 @@ async function executeTask(
     if (!firstResultSeenAt) firstResultSeenAt = Date.now();
     try {
       const result = parseResultFile(fs.readFileSync(resultPath, "utf8"));
-      if (tiktok) applyTikTokScriptResult(tiktok, result.data);
       publishTaskResult(
         request,
         startedAt,
         result.status,
         result.code,
         result.message,
-        tiktok ? sanitizeTikTokResult(result.data, tiktok) : result.data,
+        result.data,
       );
       await cleanupActiveTask();
     } catch (error) {
@@ -2075,11 +2115,6 @@ async function executeTask(
         "FAILURE",
         "RESULT_PARSE_FAILED",
         error instanceof Error ? error.message : String(error),
-      );
-      recordTikTokFailure(
-        tiktok,
-        "RESULT_PARSE_FAILED",
-        Boolean(activeTask?.sideEffectCommitted),
       );
       await cleanupActiveTask();
     }
@@ -2101,8 +2136,7 @@ async function executeTask(
     checkpointAckFilePath: checkpointAckPath,
     engineStopScriptPath,
     engineStopResultPath,
-    tiktok,
-    adbKeyboardActive,
+    adbKeyboardActive: false,
   };
   activeTask = currentTask;
   scheduleActiveTaskTimeout(currentTask);
@@ -2123,7 +2157,6 @@ async function executeTask(
     );
     if (queuedPreemptor) await preemptActiveTask(queuedPreemptor.request);
   } catch (error) {
-    recordTikTokFailure(tiktok, "AUTOJS_LAUNCH_FAILED");
     publishTaskResult(
       request,
       startedAt,
@@ -2139,6 +2172,7 @@ async function executeTask(
 function processNextTask(): void {
   if (
     activeTask ||
+    activeClientTask ||
     isStartingTask ||
     deploymentBlockId ||
     remoteSessionPeer?.isActive()
@@ -2163,7 +2197,11 @@ function processNextTask(): void {
   }
 }
 
-/** 校验、去重并将收到的任务加入本机优先队列。 */
+/**
+ * 校验、去重并将收到的任务加入本机优先队列。
+ *
+ * @param value 任务主题收到的原始载荷。
+ */
 async function enqueueTask(value: unknown): Promise<void> {
   let request: DeviceTaskRequest;
   try {
@@ -2180,10 +2218,6 @@ async function enqueueTask(value: unknown): Promise<void> {
       "DEVICE_MISMATCH",
       "Task targets another device",
     );
-    return;
-  }
-  if (request.scriptId === "iph-order.preview" && request.preemptRunning) {
-    publishTaskResult(request, Date.now(), "REJECTED", "IPH_PREVIEW_CONTROL_BUSY", "Preview cannot preempt another task");
     return;
   }
   if (deploymentBlockId) {
@@ -2231,11 +2265,15 @@ async function enqueueTask(value: unknown): Promise<void> {
     enqueuedAt: Date.now(),
   });
   publishTaskState();
-  if (activeTask) await preemptActiveTask(request);
+  if (activeTask || activeClientTask) await preemptActiveTask(request);
   processNextTask();
 }
 
-/** 原子写入 supervisor 待激活描述并退出当前发布进程。 */
+/**
+ * 原子写入 supervisor 待激活描述并退出当前发布进程。
+ *
+ * @param pending 待激活版本描述。
+ */
 async function requestSupervisorActivation(
   pending: PendingActivation,
 ): Promise<void> {
@@ -2255,7 +2293,11 @@ async function requestSupervisorActivation(
   process.exit(98);
 }
 
-/** 发布部署事件并等待当前运行时的可信接收通道确认。 */
+/**
+ * 发布部署事件并等待当前运行时的可信接收通道确认。
+ *
+ * @param event 部署生命周期事件。
+ */
 async function publishDeploymentEvent(
   event: DeviceDeploymentEvent,
 ): Promise<void> {
@@ -2285,7 +2327,12 @@ async function publishDeploymentEvent(
   }
 }
 
-/** Publish a non-secret operations session lifecycle event. */
+/**
+ * Publish a non-secret operations session lifecycle event.
+ *
+ * @param event 短期运维会话事件。
+ * @returns MQTT 发送确认 Promise。
+ */
 function publishOpsEvent(event: DeviceOpsSessionEvent): Promise<void> {
   return publishMqttWithAck(opsEventsTopic, event, false);
 }
@@ -2319,7 +2366,8 @@ const opsSessionManager = new DeviceOpsSessionManager({
   allowedWsOrigins: config.ops.allowedWsOrigins,
   executor: opsExecutor,
   isDeploymentBlocked: () => Boolean(deploymentBlockId),
-  isRemoteControlBlocked: () => Boolean(remoteSessionPeer?.isActive() || iphPreviewOperation),
+  isRemoteControlBlocked: () =>
+    Boolean(remoteSessionPeer?.isActive() || activeClientTask),
   publishEvent: publishOpsEvent,
 });
 
@@ -2331,7 +2379,12 @@ remoteSessionPeer = config.remoteControl.enabled
       localScrcpyUrl: config.remoteControl.localScrcpyUrl,
       isDeploymentBlocked: () => Boolean(deploymentBlockId),
       isDeviceControlBusy: () =>
-        Boolean(activeTask || isStartingTask || opsSessionManager.isActive()),
+        Boolean(
+          activeTask ||
+            activeClientTask ||
+            isStartingTask ||
+            opsSessionManager.isActive(),
+        ),
       onInactive: processNextTask,
       publishEvent: publishRemoteSessionEvent,
       ...(rtcSidecarDigest
@@ -2367,7 +2420,8 @@ const deploymentManager = new DeploymentManager({
       }
     },
     cancelQueuedTasks: cancelQueuedTasksForDeployment,
-    isTaskExecutorIdle: () => !activeTask && !isStartingTask,
+    isTaskExecutorIdle: () =>
+      !activeTask && !activeClientTask && !isStartingTask,
     forceStopActiveTask: forceStopActiveTaskForDeployment,
     publishEvent: publishDeploymentEvent,
     activate: requestSupervisorActivation,
@@ -2433,6 +2487,7 @@ async function reportDeploymentReady(): Promise<void> {
 
 let mqttConnectionHandled = false;
 
+/** 处理 MQTT 管理连接建立后的主题订阅与初始化状态重放。 */
 function handleMqttConnect(): void {
   if (mqttConnectionHandled) return;
   mqttConnectionHandled = true;

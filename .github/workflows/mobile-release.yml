@@ -25,7 +25,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter one-autojs6-mobile typecheck
       - run: pnpm --filter one-autojs6-mobile test
-      - run: pnpm --filter one-autojs6-mobile test:iph-preview
       - name: Build immutable artifact
         id: artifact
         run: |

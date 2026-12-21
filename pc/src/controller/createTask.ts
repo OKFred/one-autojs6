@@ -1,39 +1,32 @@
 import type { Context } from "hono";
 import { AutojsService } from "../service/autojs.service.js";
-import type { TrustedScriptId } from "../service/node-server.service.js";
-import type { TaskPriority } from "../service/node-server.service.js";
-import { parseIphPreviewParams } from "../../../mobile/src/iph-order-preview-flow.js";
+import {
+  isValidTrustedScriptId,
+  type TaskPriority,
+} from "../service/node-server.service.js";
 
 const autojsService = AutojsService.getInstance();
 
-const trustedScriptIds: TrustedScriptId[] = [
-  "iph-order.preflight",
-  "iph-order.preview",
-  "device.apps.list",
-  "app.install",
-  "app.version.check",
-  "app.update.store",
-  "app.update.zip",
-  "file.download",
-  "tiktok.post",
-  "device.network.switch",
-];
-
-/** 判断字符串是否为 PC 允许代理的可信脚本标识。 */
-function isTrustedScriptId(value: string): value is TrustedScriptId {
-  return trustedScriptIds.includes(value as TrustedScriptId);
+/**
+ * 判断输入值是否为普通 JSON 对象。
+ *
+ * @param value 待检测的未知值。
+ * @returns 普通对象时返回 true。
+ */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
- * 下发手机端可信脚本任务。
+ * 下发手机端可信脚本任务（支持内置通用脚本与已激活的 ScenarioBundle 场景脚本）。
  * 原始 JavaScript、Shell、kill 与动态监听配置不再受支持。
  *
  * @swagger
  * /api/tasks:
  *   post:
  *     tags: [任务]
- *     summary: 下发已注册的手机可信脚本
- *     description: preemptRunning 会强制停止同级或更低优先级任务。iph-order.preflight 仅接受空 params；iph-order.preview 只接受 previewId、shop、items、可选 pref 和 budgetFen，不可抢占、清空购物车、提交订单或支付。
+ *     summary: 下发已注册的手机可信脚本任务
+ *     description: 支持客户端内置通用脚本（如 device.apps.list、device.screen.lock）与环境激活的 ScenarioBundle 场景脚本。preemptRunning 会强制停止同级或更低优先级任务；device.screen.lock 仅接受空 params 对象。
  *     requestBody:
  *       required: true
  *       content:
@@ -44,6 +37,7 @@ function isTrustedScriptId(value: string): value is TrustedScriptId {
  *             properties:
  *               scriptId:
  *                 type: string
+ *                 example: device.screen.lock
  *               params:
  *                 type: object
  *                 additionalProperties: true
@@ -61,11 +55,14 @@ function isTrustedScriptId(value: string): value is TrustedScriptId {
  *                 default: false
  *     responses:
  *       200:
- *         description: Broker 已确认下发
+ *         description: Broker 已确认异步下发
  *       400:
  *         description: 请求参数错误
  *       401:
  *         description: Bearer Token 缺失或错误
+ *
+ * @param c Hono 请求上下文。
+ * @returns 统一响应信封。
  */
 export async function createTask(c: Context) {
   try {
@@ -77,25 +74,40 @@ export async function createTask(c: Context) {
       priority?: TaskPriority;
       preemptRunning?: boolean;
     }>();
-    if (!body.scriptId || !isTrustedScriptId(body.scriptId)) {
+    if (!isValidTrustedScriptId(body.scriptId)) {
       return c.json(
         {
           ok: false,
           message:
-            "A registered scriptId is required; remote source and shell tasks are disabled",
+            "A valid trusted scriptId is required; remote source and shell tasks are disabled",
           data: {},
         },
         400,
       );
     }
-    if (body.scriptId === "iph-order.preflight" && body.params !== undefined && (
-      body.params === null || typeof body.params !== "object" ||
-      Array.isArray(body.params) || Object.keys(body.params).length !== 0
-    )) {
-      return c.json({ ok: false, message: "iph-order.preflight accepts only an empty params object", data: {} }, 400);
+    if (body.params !== undefined && !isPlainObject(body.params)) {
+      return c.json(
+        {
+          ok: false,
+          message: "params must be a JSON object",
+          data: {},
+        },
+        400,
+      );
     }
-    if (body.scriptId === "iph-order.preview" && (!parseIphPreviewParams(body.params) || body.preemptRunning === true || (body.timeout !== undefined && (typeof body.timeout !== "number" || !Number.isInteger(body.timeout) || body.timeout < 30 || body.timeout > 300)))) {
-      return c.json({ ok: false, message: "Invalid checkout-only preview parameters or timeout", data: {} }, 400);
+    const params = body.params ?? {};
+    if (
+      body.scriptId === "device.screen.lock" &&
+      Object.keys(params).length !== 0
+    ) {
+      return c.json(
+        {
+          ok: false,
+          message: "device.screen.lock accepts only an empty params object",
+          data: {},
+        },
+        400,
+      );
     }
     if (
       body.priority !== undefined &&
@@ -125,10 +137,14 @@ export async function createTask(c: Context) {
         400,
       );
     }
-    const timeout = Number.parseInt(String(body.timeout || (body.scriptId === "iph-order.preflight" ? "30" : body.scriptId === "iph-order.preview" ? "300" : "120")), 10);
+    const defaultTimeout = body.scriptId === "device.screen.lock" ? "15" : "120";
+    const timeout = Number.parseInt(
+      String(body.timeout || defaultTimeout),
+      10,
+    );
     const task = await autojsService.dispatchTask(
       body.scriptId,
-      body.params || {},
+      params,
       timeout,
       body.clientId,
       body.priority,

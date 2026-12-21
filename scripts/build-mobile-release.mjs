@@ -122,6 +122,144 @@ function assertArchiveHasNoLinks(archivePath) {
   }
 }
 
+/**
+ * 从 pnpm-lock.yaml 文本中移除 mobile importer 下的本地 link: 条目，供隔离 staging deploy 解析第三方依赖。
+ *
+ * @param {string} lockfileContent 原始 pnpm-lock.yaml 文本。
+ * @returns {string} 剥离本地 link: 依赖后的 lockfile 文本。
+ */
+function stripMobileLinkImportersFromLockfile(lockfileContent) {
+  const lines = lockfileContent.split(/\r?\n/);
+  const output = [];
+  let inMobileImporter = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^  mobile:\s*$/.test(line)) {
+      inMobileImporter = true;
+      output.push(line);
+      continue;
+    }
+    if (inMobileImporter && /^  [a-zA-Z0-9_-]+:\s*$/.test(line)) {
+      inMobileImporter = false;
+    }
+    if (
+      inMobileImporter &&
+      /^      (?:'[^']+'|[A-Za-z0-9@/_.-]+):\s*$/.test(line) &&
+      i + 2 < lines.length &&
+      lines[i + 1].includes("specifier: link:") &&
+      lines[i + 2].includes("version: link:")
+    ) {
+      i += 2;
+      continue;
+    }
+    output.push(line);
+  }
+  return `${output.join("\n").replace(/\n+$/, "")}\n`;
+}
+
+/**
+ * 递归将本地 `link:` 包及其 `workspace:*` 内部运行时依赖物化复制到发布目录 `node_modules`。
+ *
+ * @param {string} baseDir 解析 `link:` 相对路径的基准目录。
+ * @param {Record<string, string>} dependencies 待处理的依赖映射。
+ * @param {string} targetNodeModules 发布包 `node_modules` 根目录。
+ * @returns {Record<string, string>} 将 `link:` 替换为真实语义版本后的依赖表。
+ */
+function materializeLinkedDependencies(
+  baseDir,
+  dependencies,
+  targetNodeModules,
+) {
+  const visited = new Map();
+
+  /**
+   * 复制单个本地包（仅包含运行时 dist 与净化后的 package.json）。
+   *
+   * @param {string} pkgRealDir 本地包真实目录。
+   * @returns {{ name: string, version: string }} 包名与版本号。
+   */
+  function bundleLocalPackage(pkgRealDir) {
+    const resolvedDir = fs.realpathSync(pkgRealDir);
+    if (visited.has(resolvedDir)) {
+      return visited.get(resolvedDir);
+    }
+    const rawPkg = JSON.parse(
+      fs.readFileSync(path.join(resolvedDir, "package.json"), "utf8"),
+    );
+    const info = { name: rawPkg.name, version: rawPkg.version || "0.0.0" };
+    visited.set(resolvedDir, info);
+
+    const normalizedDeps = {};
+    for (const [depName, depSpec] of Object.entries(
+      rawPkg.dependencies || {},
+    )) {
+      if (
+        typeof depSpec === "string" &&
+        (depSpec.startsWith("workspace:") || depSpec.startsWith("link:"))
+      ) {
+        const candidatePath = depSpec.startsWith("link:")
+          ? path.resolve(resolvedDir, depSpec.slice("link:".length))
+          : path.join(resolvedDir, "node_modules", ...depName.split("/"));
+        const childInfo = bundleLocalPackage(candidatePath);
+        normalizedDeps[depName] = childInfo.version;
+      } else {
+        normalizedDeps[depName] = depSpec;
+      }
+    }
+
+    const destDir = path.join(targetNodeModules, ...info.name.split("/"));
+    fs.rmSync(destDir, { recursive: true, force: true });
+    fs.mkdirSync(destDir, { recursive: true });
+
+    const distDir = path.join(resolvedDir, "dist");
+    if (!fs.existsSync(distDir) || !fs.statSync(distDir).isDirectory()) {
+      throw new Error(
+        `Linked package ${info.name} is missing built dist/ directory at ${distDir}`,
+      );
+    }
+    fs.cpSync(distDir, path.join(destDir, "dist"), {
+      recursive: true,
+      dereference: true,
+    });
+    for (const mapFile of listFiles(path.join(destDir, "dist")).filter(
+      (file) => file.endsWith(".d.ts") || file.endsWith(".map"),
+    )) {
+      fs.rmSync(path.join(destDir, "dist", mapFile), { force: true });
+    }
+
+    const cleanPkgJson = {
+      name: info.name,
+      version: info.version,
+      ...(rawPkg.type ? { type: rawPkg.type } : {}),
+      ...(rawPkg.main ? { main: rawPkg.main } : {}),
+      ...(rawPkg.exports ? { exports: rawPkg.exports } : {}),
+      ...(Object.keys(normalizedDeps).length > 0
+        ? { dependencies: normalizedDeps }
+        : {}),
+    };
+    fs.writeFileSync(
+      path.join(destDir, "package.json"),
+      `${JSON.stringify(cleanPkgJson, null, 2)}\n`,
+    );
+    return info;
+  }
+
+  const resolvedTopDependencies = {};
+  for (const [depName, depSpec] of Object.entries(dependencies || {})) {
+    if (typeof depSpec === "string" && depSpec.startsWith("link:")) {
+      const linkedTarget = path.resolve(
+        baseDir,
+        depSpec.slice("link:".length),
+      );
+      const bundled = bundleLocalPackage(linkedTarget);
+      resolvedTopDependencies[depName] = bundled.version;
+    } else {
+      resolvedTopDependencies[depName] = depSpec;
+    }
+  }
+  return resolvedTopDependencies;
+}
+
 runWorkspaceBinary(mobileRoot, "tsc", []);
 
 const temporaryRoot = fs.mkdtempSync(
@@ -162,6 +300,15 @@ try {
   );
   const preparedNodeModules =
     process.env.AUTOJS6_RELEASE_PRODUCTION_NODE_MODULES;
+  const externalDependencies = Object.fromEntries(
+    Object.entries(packageJson.dependencies || {}).filter(
+      ([, spec]) => !(typeof spec === "string" && spec.startsWith("link:")),
+    ),
+  );
+  const hasLinkedDependencies =
+    Object.keys(externalDependencies).length !==
+    Object.keys(packageJson.dependencies || {}).length;
+
   if (preparedNodeModules) {
     const resolvedNodeModules = path.resolve(preparedNodeModules);
     if (!fs.statSync(resolvedNodeModules).isDirectory()) {
@@ -176,6 +323,49 @@ try {
     fs.rmSync(path.join(releaseRoot, "node_modules", ".package-lock.json"), {
       force: true,
     });
+  } else if (hasLinkedDependencies) {
+    const stagingWorkspace = path.join(temporaryRoot, "staging-workspace");
+    fs.mkdirSync(path.join(stagingWorkspace, "mobile"), { recursive: true });
+    fs.mkdirSync(path.join(stagingWorkspace, "pc"), { recursive: true });
+    for (const rootFile of ["pnpm-workspace.yaml", ".pnpm-config.json"]) {
+      const srcPath = path.join(repositoryRoot, rootFile);
+      if (fs.existsSync(srcPath)) {
+        fs.copyFileSync(srcPath, path.join(stagingWorkspace, rootFile));
+      }
+    }
+    fs.copyFileSync(
+      path.join(repositoryRoot, "pc", "package.json"),
+      path.join(stagingWorkspace, "pc", "package.json"),
+    );
+    fs.writeFileSync(
+      path.join(stagingWorkspace, "mobile", "package.json"),
+      `${JSON.stringify(
+        {
+          ...packageJson,
+          dependencies: externalDependencies,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    fs.writeFileSync(
+      path.join(stagingWorkspace, "pnpm-lock.yaml"),
+      stripMobileLinkImportersFromLockfile(
+        fs.readFileSync(path.join(repositoryRoot, "pnpm-lock.yaml"), "utf8"),
+      ),
+    );
+    runPnpm(
+      [
+        "--config.node-linker=hoisted",
+        "--filter",
+        "one-autojs6-mobile",
+        "deploy",
+        "--prod",
+        "--legacy",
+        releaseRoot,
+      ],
+      { cwd: stagingWorkspace, stdio: "inherit" },
+    );
   } else {
     runPnpm(
       [
@@ -190,6 +380,11 @@ try {
       { cwd: repositoryRoot, stdio: "inherit" },
     );
   }
+  const packagedDependencies = materializeLinkedDependencies(
+    mobileRoot,
+    packageJson.dependencies || {},
+    path.join(releaseRoot, "node_modules"),
+  );
   fs.writeFileSync(
     path.join(releaseRoot, "package.json"),
     `${JSON.stringify(
@@ -198,7 +393,7 @@ try {
         version: packageJson.version,
         type: packageJson.type,
         main: "dist/client.js",
-        dependencies: packageJson.dependencies,
+        dependencies: packagedDependencies,
       },
       null,
       2,
@@ -225,11 +420,23 @@ try {
       force: true,
     });
   }
-  for (const developmentPackage of ["typescript", "tsx", "@types/node"]) {
+  for (const developmentPackage of [
+    "typescript",
+    "tsx",
+    "@types/node",
+    "@types/ws",
+  ]) {
     fs.rmSync(path.join(releaseRoot, "node_modules", developmentPackage), {
       recursive: true,
       force: true,
     });
+  }
+  const typesScopeDir = path.join(releaseRoot, "node_modules", "@types");
+  if (
+    fs.existsSync(typesScopeDir) &&
+    fs.readdirSync(typesScopeDir).length === 0
+  ) {
+    fs.rmSync(typesScopeDir, { recursive: true, force: true });
   }
   for (const deployMetadata of [
     "node_modules/.bin",
@@ -298,6 +505,19 @@ try {
     throw new Error(
       `Release contains forbidden files: ${forbidden.join(", ")}`,
     );
+  }
+  for (const relativeFilePath of listFiles(releaseRoot)) {
+    const fullFilePath = path.join(releaseRoot, relativeFilePath);
+    const stat = fs.lstatSync(fullFilePath);
+    if (stat.isSymbolicLink()) {
+      const targetContent = fs.readFileSync(fullFilePath);
+      fs.unlinkSync(fullFilePath);
+      fs.writeFileSync(fullFilePath, targetContent);
+    } else if (stat.isFile() && stat.nlink > 1) {
+      const content = fs.readFileSync(fullFilePath);
+      fs.unlinkSync(fullFilePath);
+      fs.writeFileSync(fullFilePath, content);
+    }
   }
   const gitCommit =
     process.env.GITHUB_SHA ||

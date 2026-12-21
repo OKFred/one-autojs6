@@ -1,3 +1,4 @@
+import { parseScenarioBundleReference } from "@this-time-tech/rpa-mobile-protocol";
 import { isRecord } from "./protocol.js";
 import { isReleaseVersion } from "./release-manifest.js";
 
@@ -55,12 +56,22 @@ export interface DeviceDeploymentEvent {
   timestamp: number;
 }
 
-/** 校验部署标识。 */
+/**
+ * 校验部署标识格式。
+ *
+ * @param value 未知部署 ID。
+ * @returns 满足 UUID 字符串格式时返回 true。
+ */
 function validId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-fA-F-]{36}$/.test(value);
 }
 
-/** 校验环境配置不夹带常见密钥字段。 */
+/**
+ * 校验环境配置不夹带常见密钥字段。
+ *
+ * @param value 待递归检查的配置值。
+ * @param depth 当前嵌套深度。
+ */
 function assertNonSensitiveConfig(value: unknown, depth = 0): void {
   if (depth > 8) throw new Error("Environment config is too deeply nested");
   if (Array.isArray(value)) {
@@ -76,7 +87,34 @@ function assertNonSensitiveConfig(value: unknown, depth = 0): void {
   }
 }
 
-/** 解析并严格校验部署命令。 */
+/**
+ * 校验环境配置中可选的 `scenarioBundles` 引用列表。
+ *
+ * @param value `environment.config.scenarioBundles` 原始值。
+ */
+function assertValidScenarioBundles(value: unknown): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) {
+    throw new Error("Environment config scenarioBundles must be an array");
+  }
+  const seenBundleIds = new Set<string>();
+  for (const item of value) {
+    const parsed = parseScenarioBundleReference(item);
+    if (seenBundleIds.has(parsed.bundleId)) {
+      throw new Error(
+        `Duplicate scenario bundleId in deployment config: ${parsed.bundleId}`,
+      );
+    }
+    seenBundleIds.add(parsed.bundleId);
+  }
+}
+
+/**
+ * 解析并严格校验部署命令。
+ *
+ * @param value 来自部署管理主题的未知载荷。
+ * @returns 校验通过的部署命令。
+ */
 export function parseDeviceDeploymentCommand(
   value: unknown,
 ): DeviceDeploymentCommand {
@@ -150,6 +188,7 @@ export function parseDeviceDeploymentCommand(
     );
   }
   assertNonSensitiveConfig(environment.config);
+  assertValidScenarioBundles(environment.config.scenarioBundles);
   if (value.activationMode !== "GRACEFUL" && value.activationMode !== "FORCE") {
     throw new Error("Unsupported deployment activation mode");
   }
