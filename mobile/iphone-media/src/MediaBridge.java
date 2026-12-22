@@ -1,6 +1,9 @@
 package com.okfred.iphone;
 
 import android.graphics.ImageFormat;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.ColorSpace;
 import android.graphics.Rect;
 import android.media.Image;
 import android.media.MediaCodec;
@@ -22,6 +25,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /** One-shot app_process bridge. No camera, screen, device, file path, or network input. */
 public final class MediaBridge {
@@ -31,7 +35,7 @@ public final class MediaBridge {
     private static final int EOS = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
     private static volatile long lastProgress;
     private final AccessUnits.Reader reader = new AccessUnits.Reader();
-    private final AccessUnits.Writer writer = new AccessUnits.Writer();
+    private AccessUnits.Writer writer = new AccessUnits.Writer();
     private final DataInputStream input = new DataInputStream(
             new BufferedInputStream(new FileInputStream(FileDescriptor.in)));
     private final DataOutputStream output = new DataOutputStream(
@@ -49,6 +53,13 @@ public final class MediaBridge {
         this.width = width;
         this.height = height;
         this.outHeight = Pattern.scaledHeight(width, height);
+    }
+
+    /** Fixed Calculator geometry is independent of the synthetic HEVC profile. */
+    private MediaBridge() {
+        width = Calculator.WIDTH;
+        height = Calculator.HEIGHT;
+        outHeight = Calculator.OUT_HEIGHT;
     }
 
     /**
@@ -91,6 +102,106 @@ public final class MediaBridge {
         String enc = choose(true, Pattern.OUT_WIDTH, Pattern.scaledHeight(720, 1280), encode);
         return new JSONObject().put("available", dec != null && enc != null)
                 .put("hevcDecoders", decode).put("avcEncoders", encode);
+    }
+
+    /**
+     * Decode a bounded screenshot to AX coordinates, never carrying a metadata field into AVC.
+     * @param shots live protocol state @param data encoded PNG or JPEG
+     * @returns opaque sRGB pixels to verify before starting an encoder.
+     */
+    private int[] decode(Calculator shots, byte[] data) throws IOException {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        shots.dimensions(options.outWidth, options.outHeight);
+        if (!"image/png".equals(options.outMimeType) && !"image/jpeg".equals(options.outMimeType)) {
+            throw new IOException("image-format");
+        }
+        options.inJustDecodeBounds = false;
+        options.inScaled = false;
+        options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        options.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB);
+        Bitmap full = BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (full == null) throw new IOException("image");
+        Bitmap scaled = null;
+        try {
+            shots.dimensions(full.getWidth(), full.getHeight());
+            scaled = Bitmap.createScaledBitmap(full, width, height, true);
+            int[] pixels = new int[width * height];
+            scaled.getPixels(pixels, 0, width, 0, 0, width, height);
+            return pixels;
+        } finally {
+            if (scaled != null && scaled != full) scaled.recycle();
+            full.recycle();
+        }
+    }
+
+    /** @returns nothing, processes one authorized picture fully before the next blocking read. */
+    private void calculator() throws Exception {
+        Calculator shots = new Calculator();
+        for (byte[] data; (data = shots.next(input)) != null;) {
+            int[] rgb = null;
+            try {
+                rgb = decode(shots, data);
+                Calculator.verify(rgb);
+                encodeShot(rgb, shots.pts);
+            } finally {
+                Arrays.fill(data, (byte) 0);
+                if (rgb != null) Arrays.fill(rgb, 0);
+            }
+        }
+    }
+
+    /**
+     * One codec instance and immediate EOS per screenshot prevent inter-frame dependencies or
+     * waiting on the next stdin record. Only one checked IDR with fresh SPS/PPS may be emitted.
+     * @param rgb verified screenshot @param pts caller-relative timestamp @returns nothing.
+     */
+    private void encodeShot(int[] rgb, long pts) throws Exception {
+        int w = Calculator.OUT_WIDTH;
+        writer = new AccessUnits.Writer(pts);
+        encodedEnd = false;
+        encoder = MediaCodec.createByCodecName(choose(true, w, outHeight, null));
+        try {
+            MediaFormat target = MediaFormat.createVideoFormat(AVC, w, outHeight);
+            target.setInteger(MediaFormat.KEY_COLOR_FORMAT, FLEXIBLE);
+            target.setInteger(MediaFormat.KEY_BIT_RATE, 1_200_000);
+            target.setInteger(MediaFormat.KEY_FRAME_RATE, 4);
+            target.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 0);
+            target.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+            target.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            target.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+            target.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC);
+            encoder.configure(target, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            encoder.start();
+            int in = encoder.dequeueInputBuffer(1_000_000);
+            if (in < 0) throw new IOException("input");
+            Image image = encoder.getInputImage(in);
+            if (image == null || image.getFormat() != ImageFormat.YUV_420_888) throw new IOException("image");
+            Rect crop = image.getCropRect();
+            Image.Plane[] planes = image.getPlanes();
+            if (crop.width() != w || crop.height() != outHeight || planes.length != 3
+                    || (crop.left | crop.top) % 2 != 0) throw new IOException("crop");
+            for (int i = 0; i < planes.length; i++) {
+                int scale = i == 0 ? 1 : 2;
+                int row = planes[i].getRowStride(), pixel = planes[i].getPixelStride();
+                ByteBuffer plane = planes[i].getBuffer().duplicate();
+                plane.position(plane.position() + crop.top / scale * row + crop.left / scale * pixel);
+                Calculator.render(rgb, i, plane, row, pixel);
+            }
+            encoder.queueInputBuffer(in, 0, w * outHeight * 3 / 2, 0, 0);
+            boolean ended = false;
+            while (!encodedEnd) {
+                if (!ended && (in = encoder.dequeueInputBuffer(1_000)) >= 0) {
+                    encoder.queueInputBuffer(in, 0, 0, 250_000, EOS);
+                    ended = true;
+                }
+                drain(5_000);
+            }
+            if (!ended || writer.frames != 1) throw new IOException("encode-count");
+        } finally {
+            encoder.release();
+        }
     }
 
     /** @returns nothing. First packet carries HEVC decoder parameter sets. */
@@ -247,13 +358,14 @@ public final class MediaBridge {
         }
     }
 
-    /** @returns nothing, handles blocked pipes or a wedged codec in this dedicated process only. */
-    private static void timeout() {
+    /** @param calculator true only for the bounded screenshot mode @returns nothing, also bounds blocked pipes. */
+    private static void timeout(boolean calculator) {
         final long start = lastProgress = System.nanoTime();
         Thread watchdog = new Thread(() -> {
             while (true) {
                 long now = System.nanoTime();
-                if (now - start > 35_000_000_000L || now - lastProgress > 7_000_000_000L) {
+                if (now - start > (calculator ? Calculator.MAX_TIME_US * 1000 : 35_000_000_000L)
+                        || now - lastProgress > (calculator ? 14_000_000_000L : 7_000_000_000L)) {
                     System.exit(124);
                 }
                 android.os.SystemClock.sleep(100);
@@ -263,19 +375,22 @@ public final class MediaBridge {
         watchdog.start();
     }
 
-    /** @param args --probe or --transcode WIDTH HEIGHT @returns nothing, exits nonzero on failure. */
+    /** @param args --probe, --calculator or --transcode WIDTH HEIGHT @returns nothing, exits nonzero on failure. */
     public static void main(String[] args) {
-        timeout();
+        boolean calculator = args.length == 1 && "--calculator".equals(args[0]);
+        timeout(calculator);
         try {
             if (args.length == 1 && "--probe".equals(args[0])) {
                 new FileOutputStream(FileDescriptor.out).write((probe() + "\n").getBytes(StandardCharsets.UTF_8));
+            } else if (calculator) {
+                new MediaBridge().calculator();
             } else if (args.length == 3 && "--transcode".equals(args[0])) {
                 new MediaBridge(Integer.parseInt(args[1]), Integer.parseInt(args[2])).run();
             } else {
                 throw new IllegalArgumentException("arguments");
             }
         } catch (Exception failure) {
-            String category = failure instanceof SecurityException ? "pattern-rejected"
+            String category = failure instanceof SecurityException ? (calculator ? "calculator-rejected" : "pattern-rejected")
                     : failure instanceof IOException ? failure.getMessage()
                     : failure.getClass().getSimpleName();
             if (category == null || !category.matches("[a-zA-Z-]{1,30}")) category = "io-failed";

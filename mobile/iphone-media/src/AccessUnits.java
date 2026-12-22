@@ -88,9 +88,21 @@ final class AccessUnits {
     /** Output side. Retain the encoder configuration and prefix each independently decodable frame. */
     static final class Writer {
         int frames;
+        private final long singlePts;
         private byte[] sps;
         private byte[] pps;
         private int key = -1;
+
+        /** @returns a writer using the original fixed synthetic frame clock. */
+        Writer() {
+            singlePts = -1;
+        }
+
+        /** @param pts caller clock for one fresh encoder instance, whose sole input has timestamp zero. */
+        Writer(long pts) {
+            if (pts < 0 || pts >= Calculator.MAX_TIME_US) throw new IllegalArgumentException("timestamp");
+            singlePts = pts;
+        }
 
         /**
          * @param output binary destination
@@ -109,6 +121,10 @@ final class AccessUnits {
                 int end = prefix(data, at);
                 if (at >= end) throw new IOException("avc-unit");
                 int type = data[at] & 31;
+                if (singlePts >= 0 && (end - at < 2 || (data[at] & 128) != 0
+                        || (type != 5 && type != 7 && type != 8 && type != 6 && type != 9 && type != 12))) {
+                    throw new IOException("avc-independent");
+                }
                 if (type == 7) sps = Arrays.copyOfRange(data, at, end);
                 if (type == 8) pps = Arrays.copyOfRange(data, at, end);
                 if (type == 5 || type == 1) {
@@ -118,12 +134,17 @@ final class AccessUnits {
                 offset = end;
             }
             if (video.size() == 0) return;
-            Pattern.checkTime(frames, pts);
+            if (singlePts < 0) {
+                Pattern.checkTime(frames, pts);
+            } else {
+                if (frames != 0 || !sync || pts != 0) throw new IOException("avc-independent");
+                pts = singlePts;
+            }
             if (sps == null || pps == null || (!sync && (key == -1 || frames - key > Pattern.FPS + 1))) {
                 throw new IOException("avc-sync");
             }
             int size = video.size() + (sync ? 8 + sps.length + pps.length : 0);
-            if (size > MAX_PACKET) throw new IOException("avc-size");
+            if (size > (singlePts < 0 ? MAX_PACKET : 1 << 20)) throw new IOException("avc-size");
             output.writeInt(size);
             output.writeLong(pts);
             if (sync) {

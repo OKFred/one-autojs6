@@ -46,6 +46,7 @@ try {
     '-d',
     tmp,
     'src/MediaBridge.java',
+    'src/Calculator.java',
     'src/Pattern.java',
     'src/AccessUnits.java',
   ]);
