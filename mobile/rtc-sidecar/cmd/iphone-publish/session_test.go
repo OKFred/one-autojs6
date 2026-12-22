@@ -77,7 +77,7 @@ func sockets(t *testing.T) (*websocket.Conn, *websocket.Conn) {
  */
 func TestPolicy(t *testing.T) {
 	const valid = `{"type":"ready","relay":true,"iceServers":[{"urls":["turn:127.0.0.1:10001?transport=tcp"],"username":"fixture","credential":"fixture"}]}`
-	cfg, err := parseReady([]byte(valid))
+	cfg, err := parseReady([]byte(valid), loopback)
 	if err != nil || cfg.ICETransportPolicy != webrtc.ICETransportPolicyRelay || len(cfg.ICEServers) != 1 {
 		t.Fatal("valid relay policy rejected")
 	}
@@ -90,7 +90,7 @@ func TestPolicy(t *testing.T) {
 		strings.Replace(valid, "tcp", "udp", 1),
 		valid + "{}",
 	} {
-		if _, err := parseReady([]byte(invalid)); err == nil {
+		if _, err := parseReady([]byte(invalid), loopback); err == nil {
 			t.Fatal("invalid ICE policy accepted")
 		}
 	}

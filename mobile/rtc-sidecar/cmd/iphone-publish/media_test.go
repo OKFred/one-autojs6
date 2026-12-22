@@ -38,6 +38,32 @@ func (r *recording) WriteRTP(packet *rtp.Packet) error {
 }
 
 /**
+ * The upstream masking encoder may restart for each approved image. Consecutive
+ * independent pictures retain their own configuration and irregular PTS.
+ * @param t Test runner.
+ * @returns Nothing.
+ */
+func TestIndependentAccessUnits(t *testing.T) {
+	var input bytes.Buffer
+	var sink recording
+	for _, pts := range []uint64{1_000_000, 1_013_000, 1_041_000} {
+		input.Write(frame(pts, bootstrap))
+	}
+	stats, err := publish(t.Context(), &input, &sink)
+	if err != nil || stats.Frames != 3 || stats.Bytes != 3*len(bootstrap) || len(sink) != 9 {
+		t.Fatal("independent frames rejected")
+	}
+	for i, ticks := range []uint32{0, 1170, 3690} {
+		for j, kind := range []byte{7, 8, 5} {
+			p := sink[3*i+j]
+			if p.Payload[0]&31 != kind || p.Timestamp-sink[0].Timestamp != ticks || p.Marker != (j == 2) {
+				t.Fatal("lost frame configuration or timing")
+			}
+		}
+	}
+}
+
+/**
  * Check that damaged or incomplete frames are dropped before packetization.
  * @param t Test runner.
  * @returns Nothing.

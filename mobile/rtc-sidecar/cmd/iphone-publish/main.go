@@ -7,8 +7,10 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,6 +25,7 @@ import (
 const (
 	maxMessage = 64 << 10
 	lease      = 5 * time.Second
+	loopback   = "127.0.0.1"
 )
 
 var (
@@ -31,9 +34,30 @@ var (
 )
 
 type options struct {
-	Port   uint16 `json:"port"`
-	Ticket string `json:"ticket"`
-	CAPEM  string `json:"caPem"`
+	Port   uint16  `json:"port"`
+	Ticket string  `json:"ticket"`
+	CAPEM  string  `json:"caPem"`
+	Host   lanHost `json:"host,omitempty"`
+}
+
+type lanHost string
+
+/**
+ * Permit loopback only via omission. An invalid or duplicate host must fail closed.
+ * @param data Optional JSON host value.
+ * @returns A protocol error unless it is a literal RFC1918 IPv4 address.
+ */
+func (h *lanHost) UnmarshalJSON(data []byte) error {
+	var host string
+	if *h != "" || json.Unmarshal(data, &host) != nil {
+		return errProtocol
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.Is4() || !addr.IsPrivate() {
+		return errProtocol
+	}
+	*h = lanHost(host)
+	return nil
 }
 
 /**
@@ -80,16 +104,28 @@ func readConfig(path string) (*websocket.Config, error) {
 	if err != nil || len(ticket) != 32 || len(o.Ticket) != 43 {
 		return nil, errProtocol
 	}
+	ip := loopback
 	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM([]byte(o.CAPEM)) {
+	if o.Host != "" {
+		ip = string(o.Host)
+		block, rest := pem.Decode([]byte(o.CAPEM))
+		if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+			return nil, errProtocol
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || cert.IsCA || cert.VerifyHostname(ip) != nil {
+			return nil, errProtocol
+		}
+		roots.AddCert(cert)
+	} else if !roots.AppendCertsFromPEM([]byte(o.CAPEM)) {
 		return nil, errProtocol
 	}
-	host := "127.0.0.1:" + strconv.Itoa(int(o.Port))
+	host := ip + ":" + strconv.Itoa(int(o.Port))
 	cfg, err := websocket.NewConfig("wss://"+host+"/publish", "https://"+host)
 	if err != nil {
 		return nil, errProtocol
 	}
-	cfg.TlsConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	cfg.TlsConfig = &tls.Config{RootCAs: roots, ServerName: ip, MinVersion: tls.VersionTLS12}
 	cfg.Protocol = []string{"ticket." + o.Ticket}
 	return cfg, nil
 }
@@ -105,17 +141,18 @@ type ready struct {
 }
 
 /**
- * Only loopback direct ICE or a loopback TCP TURN server is allowed.
+ * Direct ICE is local only. LAN sessions are bound to TURN/TCP on the pinned PC.
  * @param data First signaling message.
+ * @param host Validated address of the authenticated WSS server.
  * @returns A policy for a single publisher.
  */
-func parseReady(data []byte) (webrtc.Configuration, error) {
+func parseReady(data []byte, host string) (webrtc.Configuration, error) {
 	var r ready
 	var cfg webrtc.Configuration
 	if decode(data, &r) != nil || r.Type != "ready" || r.Relay == nil || r.Servers == nil {
 		return cfg, errProtocol
 	}
-	if !*r.Relay && len(r.Servers) == 0 {
+	if host == loopback && !*r.Relay && len(r.Servers) == 0 {
 		return cfg, nil
 	}
 	if !*r.Relay || len(r.Servers) != 1 {
@@ -125,9 +162,13 @@ func parseReady(data []byte) (webrtc.Configuration, error) {
 	if len(server.URLs) != 1 || len(server.Username) == 0 || len(server.Username) > 256 || len(server.Credential) == 0 || len(server.Credential) > 512 {
 		return cfg, errProtocol
 	}
-	raw := strings.TrimSuffix(strings.TrimPrefix(server.URLs[0], "turn:127.0.0.1:"), "?transport=tcp")
+	if host != loopback && (len(server.Username) < 20 || len(server.Credential) < 20 || server.Username == server.Credential) {
+		return cfg, errProtocol
+	}
+	prefix := "turn:" + host + ":"
+	raw := strings.TrimSuffix(strings.TrimPrefix(server.URLs[0], prefix), "?transport=tcp")
 	port, err := strconv.ParseUint(raw, 10, 16)
-	if err != nil || port == 0 || server.URLs[0] != "turn:127.0.0.1:"+strconv.FormatUint(port, 10)+"?transport=tcp" {
+	if err != nil || port == 0 || server.URLs[0] != prefix+strconv.FormatUint(port, 10)+"?transport=tcp" {
 		return cfg, errProtocol
 	}
 	cfg.ICETransportPolicy = webrtc.ICETransportPolicyRelay
@@ -198,6 +239,32 @@ func send(ws *websocket.Conn, msg signal) error {
 }
 
 /**
+ * Signal the producer once, only after the publisher transport is connected.
+ * @param ctx Remaining authorization lifetime.
+ * @param connected ICE/DTLS transport readiness.
+ * @param host Authenticated WSS host. Local fixtures remain silent.
+ * @param out A dedicated stderr pipe for the LAN producer.
+ * @returns An error on cancellation or failure to notify the producer.
+ */
+func awaitTransport(ctx context.Context, connected <-chan struct{}, host string, out io.Writer) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-connected:
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if host != loopback {
+		const readyLine = "ready\n"
+		if n, err := io.WriteString(out, readyLine); err != nil || n != len(readyLine) {
+			return errProtocol
+		}
+	}
+	return context.Cause(ctx)
+}
+
+/**
  * Serve exactly one session. Authorization expiry closes the peer even when input is stalled.
  * @param parent Host lifetime.
  * @param ws Authenticated signaling connection.
@@ -218,7 +285,8 @@ func session(parent context.Context, ws *websocket.Conn, input io.ReadCloser) (t
 	if textFrame.Receive(ws, &data) != nil {
 		return totals{}, errProtocol
 	}
-	policy, err := parseReady(data)
+	host := ws.Config().Location.Hostname()
+	policy, err := parseReady(data, host)
 	if err != nil {
 		return totals{}, err
 	}
@@ -242,10 +310,8 @@ func session(parent context.Context, ws *websocket.Conn, input io.ReadCloser) (t
 	if err = send(ws, signal{Type: "answer", SDP: response}); err != nil {
 		return totals{}, err
 	}
-	select {
-	case <-ctx.Done():
-		return totals{}, context.Cause(ctx)
-	case <-connected:
+	if err := awaitTransport(ctx, connected, host, os.Stderr); err != nil {
+		return totals{}, err
 	}
 	type result struct {
 		totals

@@ -43,8 +43,39 @@ func validOffer(offer string) bool {
 }
 
 /**
- * Build a send-only H.264 peer. Local testing must never contact remote ICE endpoints.
- * @param config Validated server-provided loopback policy and TURN credentials.
+ * Check each relay endpoint before ICE and omit diagnostic related addresses.
+ * The TCP connection to the PC is distinct from its loopback UDP allocations.
+ * @param raw Non-trickle offer or answer.
+ * @returns SDP stripped of the device's TURN socket address, or an error.
+ */
+func relayDescription(raw string) (string, error) {
+	lines := strings.Split(raw, "\r\n")
+	found := false
+	for i, line := range lines {
+		if strings.ContainsAny(line, "\r\n") {
+			return "", errPeer
+		}
+		text, ok := strings.CutPrefix(line, "a=candidate:")
+		if !ok {
+			continue
+		}
+		candidate, err := ice.UnmarshalCandidate(text)
+		if err != nil || candidate.Type() != ice.CandidateTypeRelay || candidate.NetworkType() != ice.NetworkTypeUDP4 ||
+			candidate.Address() != loopback || candidate.Port() == 0 || strings.Contains(text, "%") {
+			return "", errPeer
+		}
+		lines[i], _, _ = strings.Cut(line, " raddr ")
+		found = found || candidate.Component() == ice.ComponentRTP
+	}
+	if !found {
+		return "", errPeer
+	}
+	return strings.Join(lines, "\r\n"), nil
+}
+
+/**
+ * Build a send-only H.264 peer. All remote ICE peers are PC-local allocations.
+ * @param config Validated server-provided policy and TURN credentials.
  * @param stop Session cancellation function.
  * @returns Peer, publication track and connection notification, or an error.
  */
@@ -63,7 +94,7 @@ func newPeer(config webrtc.Configuration, stop context.CancelCauseFunc) (*webrtc
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	settings.SetIPFilter(net.IP.IsLoopback)
-	settings.SetRemoteIPFilter(net.IP.IsLoopback)
+	settings.SetRemoteIPFilter(func(ip net.IP) bool { return ip.Equal(net.IPv4(127, 0, 0, 1)) })
 	api := webrtc.NewAPI(webrtc.WithMediaEngine(&engine), webrtc.WithSettingEngine(settings))
 	track, err := webrtc.NewTrackLocalStaticRTP(codec, "screen", "iphone")
 	if err != nil {
@@ -112,6 +143,14 @@ func answer(ctx context.Context, pc *webrtc.PeerConnection, offer string) (strin
 	if !validOffer(offer) {
 		return "", errPeer
 	}
+	relay := pc.GetConfiguration().ICETransportPolicy == webrtc.ICETransportPolicyRelay
+	if relay {
+		var err error
+		offer, err = relayDescription(offer)
+		if err != nil {
+			return "", err
+		}
+	}
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
 		return "", err
 	}
@@ -131,6 +170,9 @@ func answer(ctx context.Context, pc *webrtc.PeerConnection, offer string) (strin
 	description := pc.LocalDescription()
 	if description == nil || !strings.Contains(description.SDP, "a=sendonly\r\n") || !strings.Contains(description.SDP, "a=candidate:") {
 		return "", errPeer
+	}
+	if relay {
+		return relayDescription(description.SDP)
 	}
 	return description.SDP, nil
 }
