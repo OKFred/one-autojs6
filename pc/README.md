@@ -1,8 +1,8 @@
 # PC 兼容服务
 
-PC 服务保留 Dashboard、SMB 代理、ADB 投屏和旧 HTTP 路由，但设备任务统一转发到 Node Server。PC 不再读取 `src/scripts/`，也不会直接向手机下发 JavaScript 或 Shell。
+PC 服务保留 Dashboard、SMB 代理、ADB 投屏和旧 HTTP 路由。配置 Node Server 时由它转发旧协议任务；未配置时可通过外部认证 MQTT Broker 直发。PC 不再读取 `src/scripts/`，也不会直接向手机下发 JavaScript 或 Shell。
 
-## 必需配置
+## Node Server 转发配置
 
 ```dotenv
 NODE_SERVER_BASE_URL=http://192.168.1.10:8787/api/v1
@@ -14,14 +14,33 @@ AUTOJS6_CLIENT_ID=phone-001
 
 ## 兼容路由变化
 
-- `POST /api/tasks`：请求体为 `{ scriptId, params?, timeout?, clientId?, priority?, preemptRunning? }`，支持客户端内置通用脚本（如 `device.apps.list`、`device.screen.lock`）及已部署激活的 `ScenarioBundle` 场景脚本，不再接受 `cat/script/useRoot`。
-- `GET /api/tasks/:taskId`：代理 Node Server 的任务详情。
-- `GET /api/tasks`：代理 Node Server 的任务列表。
+- `POST /api/tasks`：请求体为 `{ scriptId, params?, timeout?, clientId?, ...调度字段 }`，其中 `timeout` 单位为秒。支持客户端内置通用脚本及已部署激活的 `ScenarioBundle` 场景脚本，不再接受 `cat/script/useRoot`。
+- `GET /api/tasks/:taskId` 和 `GET /api/tasks`：查询 Node Server 的任务或当前 PC 进程直发的任务。
 - 应用列表、版本检查、文件下载、应用更新、网络切换和客户端不可变部署路由均统一通过可信 `scriptId` 或控制面协议调度。
 
 本地演示入口为 [`/studio/`](http://127.0.0.1:3000/studio/)，包含 ws-scrcpy 画面入口、
 设备运维按钮以及产品/开发/AI 的录制工作流说明。实现边界、验收步骤和多用户演进建议见
 [`docs/remote-control-studio.md`](./docs/remote-control-studio.md)。
+
+## 任务调度与单次 MQTT 验证
+
+`POST /api/tasks` 与 `POST /api/network/switch` 保持 Bearer 鉴权、异步受理。调度字段在 JSON 顶层，不放在 `params` 中：
+
+- 旧请求可选 `priority`、`preemptRunning`，默认分别为 `NORMAL`（网络切换为 `HIGH`）、`false`。
+- 直发请求用 `mode`：`QUEUE` 排队、`NEXT` 请求下一位、`IMMEDIATE` 可能中断可抢占任务。可加 `expectedRunningTaskId`（`idle` 或 8–100 位字母、数字、下划线、连字符），由手机在接收时比较。即使 `preemptRunning: false` 也不能混传。混传返回 400。
+- 配置 `NODE_SERVER_BASE_URL` 时，新模式返回 409，不经过 Node Server，也不自动绕行。不要为单次验证修改常驻服务配置。
+
+单次 CLI 仅发 `params: {}`，不启动 HTTP 或本地 Broker，不写入常驻服务的任务列表。先确认指定设备已激活支持新调度和空闲检查的客户端及可信脚本，且执行位和队列均空闲。旧客户端可能忽略新字段。
+
+在 `pc/` 目录中，由受信环境注入 `EMQX_PROTOCOL`（`mqtts` 或 `wss`）、`EMQX_HOST`、`EMQX_PORT`、`EMQX_USERNAME`、`EMQX_PASSWORD`，需具备目标设备 results 订阅和 tasks 发布权限。CLI 不自动加载配置文件，也不接受命令行凭据。显式选择直发：
+
+```powershell
+node --import tsx src/cli/direct-mqtt.ts --client-id <设备ID> --script-id <已核准的空参数脚本ID> --mode QUEUE --expected-running-task-id idle --timeout-ms 120000
+```
+
+CLI 使用唯一的短期 clientId，先订阅单设备结果再发 QoS 1 非保留任务，默认超时 120000 毫秒。不自动重连或重发。退出码 0 表示收到匹配的成功终态，1 表示其他终态，2 表示未能确认。按脚本约定核对 `status` 和 `code`；超时或断线不代表设备未执行，核实前不要再次下发。
+
+直发 CLI 的确认终态返回 v2 字段：protocolVersion、taskId、traceId、scriptId、status、code、message、data、startedAt、finishedAt、durationMs。此处只打印脱敏摘要，不输出 deviceId 或脚本原文，message 沿用安全代码，data 只保留共享协议允许的通用副作用、抢占关联与状态摘要白名单字段。UNCONFIRMED 只表示本次观察未获确认，不伪造任务终态。
 
 ## 短期设备运维网关
 

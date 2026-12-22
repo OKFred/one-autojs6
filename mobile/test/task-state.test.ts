@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { parseMobileQueueSnapshot } from "@this-time-tech/rpa-mobile-protocol";
 import {
   buildTaskStateSnapshot,
   canCancelActiveTask,
@@ -69,6 +70,20 @@ assert.equal(snapshot.running?.cancellable, true);
 assert.equal(snapshot.queued[0]?.position, 1);
 assert.equal(snapshot.queued[0]?.createdAt, 250);
 assert.equal(JSON.stringify(snapshot).includes("must-not-leak"), false);
+assert.equal("mode" in snapshot.queued[0]!, false);
+
+const cancelling = buildTaskStateSnapshot({
+  deviceId: "device-1", sessionId: "session_123", sessionStartedAt: 50, revision: 8, timestamp: 540,
+  active: { request: { ...active, mode: "QUEUE", priority: "NORMAL" }, enqueuedAt: 200, startedAt: 300, launched: true, cancellable: false },
+  starting: null,
+  queue: [{ request: { ...queued, mode: "IMMEDIATE", priority: "NORMAL", expectedRunningTaskId: active.taskId }, sequence: 2, enqueuedAt: 530 }],
+});
+assert.equal(cancelling.running?.mode, "QUEUE");
+assert.equal(cancelling.running?.cancellable, false);
+assert.equal(cancelling.queued[0]?.mode, "IMMEDIATE");
+assert.equal("expectedRunningTaskId" in cancelling.queued[0]!, false);
+assert.equal(parseMobileQueueSnapshot(snapshot).revision, 7);
+assert.equal(parseMobileQueueSnapshot(cancelling).revision, 8);
 
 const launching = buildTaskStateSnapshot({
   deviceId: "device-1",
@@ -82,6 +97,7 @@ const launching = buildTaskStateSnapshot({
 });
 assert.equal(launching.running?.phase, "STARTING");
 assert.equal(launching.running?.cancellable, false);
+assert.equal(parseMobileQueueSnapshot(launching).revision, 8);
 
 const starting = buildTaskStateSnapshot({
   deviceId: "device-1",
@@ -95,6 +111,7 @@ const starting = buildTaskStateSnapshot({
 });
 assert.equal(starting.running?.phase, "STARTING");
 assert.equal(starting.running?.cancellable, false);
+assert.equal(parseMobileQueueSnapshot(starting).revision, 9);
 
 const maximumQueue = Array.from({ length: 256 }, (_, index) => ({
   request: task(`task_${String(index).padStart(95, "x")}`, "NORMAL"),

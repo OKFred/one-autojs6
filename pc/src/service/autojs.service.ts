@@ -1,5 +1,6 @@
 import {
   NodeServerService,
+  type TaskMode,
   type TaskPriority,
   type TrustedScriptId,
 } from "./node-server.service.js";
@@ -26,6 +27,9 @@ export class AutojsService {
    * @param clientId 可选目标设备；默认读取 AUTOJS6_CLIENT_ID。
    * @param priority 可选调度优先级。
    * @param preemptRunning 是否显式抢占不高于当前优先级的运行任务。
+   * @param mode 直发任务调度模式，与旧调度字段互斥。
+   * @param expectedRunningTaskId 可选的运行任务 ID 或 idle。
+   * @returns 异步任务受理回执。
    */
   public async dispatchTask(
     scriptId: TrustedScriptId,
@@ -33,7 +37,9 @@ export class AutojsService {
     timeoutSeconds: number,
     clientId?: string,
     priority?: TaskPriority,
-    preemptRunning = false,
+    preemptRunning?: boolean,
+    mode?: TaskMode,
+    expectedRunningTaskId?: string,
   ) {
     return this.nodeServer.dispatch(
       scriptId,
@@ -42,6 +48,8 @@ export class AutojsService {
       clientId,
       priority,
       preemptRunning,
+      mode,
+      expectedRunningTaskId,
     );
   }
 }

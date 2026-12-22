@@ -137,6 +137,43 @@ assert.throws(
     }),
   /priority/,
 );
+const explicit = { ...base, scriptId: "device.network.switch", expectedRunningTaskId: "idle" };
+for (const mode of ["IMMEDIATE", "NEXT", "QUEUE"] as const) {
+  const request = parseDeviceTaskRequest({ ...explicit, mode });
+  assert.equal(request.mode, mode);
+  assert.equal(request.expectedRunningTaskId, "idle");
+  assert.equal(request.priority, "NORMAL");
+  assert.equal(request.preemptRunning, false);
+  assert.equal(canPreemptRunning(request, task("running_006", "LOW")), false);
+  assert.equal(findHighPriorityEvictionIndex(evictionQueue, request), -1);
+  assert.throws(() => parseDeviceTaskRequest({ ...explicit, mode, priority: "NORMAL" }), /priority/);
+  assert.throws(() => parseDeviceTaskRequest({ ...explicit, mode, preemptRunning: false }), /preemptRunning/);
+}
+for (const mode of ["NOW", "queue", null, false, 1]) {
+  assert.throws(() => parseDeviceTaskRequest({ ...explicit, mode }), /mode/);
+}
+for (const expectedRunningTaskId of ["", "IDLE", "../invalid", "a".repeat(101), null, true]) {
+  assert.throws(() => parseDeviceTaskRequest({ ...explicit, mode: "NEXT", expectedRunningTaskId }), /expectedRunningTaskId/);
+}
+assert.throws(() => parseDeviceTaskRequest({ ...explicit, mode: "IMMEDIATE", scriptVersion: 0 }), /scriptVersion/);
+assert.throws(() => parseDeviceTaskRequest(explicit), /mode/);
+assert.equal(parseDeviceTaskRequest({ ...explicit, mode: "IMMEDIATE", expectedRunningTaskId: "running_006" }).expectedRunningTaskId, "running_006");
+
+const mixed: QueuedDeviceTask[] = [];
+for (const request of [
+  task("old_high_1", "HIGH"), task("old_low_01", "LOW"),
+  { ...task("mode_tail1", "NORMAL"), mode: "QUEUE" },
+  { ...task("mode_next1", "NORMAL"), mode: "NEXT" },
+  { ...task("mode_imm01", "NORMAL"), mode: "IMMEDIATE" },
+  { ...task("mode_next2", "NORMAL"), mode: "NEXT" },
+  task("old_high_2", "HIGH"),
+] as const) {
+  insertQueuedTask(mixed, { request, sequence: mixed.length, enqueuedAt: mixed.length });
+}
+assert.deepEqual(mixed.map(({ request }) => request.taskId),
+  ["mode_imm01", "mode_next2", "mode_next1", "old_high_1", "old_high_2", "old_low_01", "mode_tail1"]);
+assert.equal(findHighPriorityEvictionIndex(mixed.filter(({ request }) => request.mode), task("old_high_3", "HIGH")), -1);
+
 assert.match(
   validateRegisteredTaskParams(
     "device.network.switch",

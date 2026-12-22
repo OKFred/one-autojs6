@@ -1,6 +1,10 @@
 import type { Context } from "hono";
 import { AutojsService } from "../service/autojs.service.js";
-import type { TaskPriority } from "../service/node-server.service.js";
+import {
+  TaskScheduleError,
+  type TaskMode,
+  type TaskPriority,
+} from "../service/node-server.service.js";
 
 const autojsService = AutojsService.getInstance();
 
@@ -37,6 +41,13 @@ const autojsService = AutojsService.getInstance();
  *         application/json:
  *           schema:
  *             type: object
+ *             dependentRequired:
+ *               expectedRunningTaskId: [mode]
+ *             not:
+ *               required: [mode]
+ *               anyOf:
+ *                 - required: [priority]
+ *                 - required: [preemptRunning]
  *             properties:
  *               target:
  *                 type: string
@@ -49,14 +60,21 @@ const autojsService = AutojsService.getInstance();
  *                 type: integer
  *                 default: 20000
  *                 description: 目标网络检测超时时间(毫秒)，默认 20 秒
+ *               mode:
+ *                 type: string
+ *                 enum: [IMMEDIATE, NEXT, QUEUE]
+ *                 description: 仅限认证 MQTT 直发，与 priority、preemptRunning 互斥
+ *               expectedRunningTaskId:
+ *                 type: string
+ *                 pattern: '^(idle|[A-Za-z0-9_-]{8,100})$'
+ *                 description: 需指定 mode；idle 要求手机空闲
  *               priority:
  *                 type: string
  *                 enum: [LOW, NORMAL, HIGH]
- *                 default: HIGH
+ *                 description: 旧协议默认 HIGH
  *               preemptRunning:
  *                 type: boolean
- *                 default: false
- *                 description: 显式抢占同级或更低优先级任务；网络切换可能已经产生副作用
+ *                 description: 旧协议默认 false；显式抢占同级或更低优先级任务
  *     responses:
  *       200:
  *         description: 任务下发成功
@@ -78,6 +96,8 @@ const autojsService = AutojsService.getInstance();
  *                       type: string
  *       400:
  *         description: 请求参数错误
+ *       409:
+ *         description: 已配置 Node Server，禁止自动降级或绕行
  *       500:
  *         description: 下发任务失败
  *
@@ -86,48 +106,30 @@ const autojsService = AutojsService.getInstance();
  */
 export async function switchNetwork(c: Context) {
   try {
-    let bodyTarget: string | undefined;
-    let bodyTimeoutMs: number | undefined;
-    let bodyClientId: string | undefined;
-    let bodyPriority: TaskPriority | undefined;
-    let bodyPreemptRunning: boolean | undefined;
-
+    let body: {
+      target?: string;
+      timeoutMs?: number;
+      clientId?: string;
+      priority?: TaskPriority;
+      preemptRunning?: boolean;
+      mode?: TaskMode;
+      expectedRunningTaskId?: string;
+    };
     try {
-      const body = await c.req.json<{
-        target?: string;
-        timeoutMs?: number;
-        clientId?: string;
-        priority?: TaskPriority;
-        preemptRunning?: boolean;
-      }>();
-      if (body) {
-        bodyTarget = body.target;
-        bodyTimeoutMs = body.timeoutMs;
-        bodyClientId = body.clientId;
-        bodyPriority = body.priority;
-        bodyPreemptRunning = body.preemptRunning;
+      const text = await c.req.text();
+      body = text ? JSON.parse(text) : {};
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return c.json({ ok: false, message: "Expected a JSON object", data: {} }, 400);
       }
-    } catch (_) {
-      // 允许无 JSON body 的请求，退回 query 参数
+    } catch {
+      return c.json({ ok: false, message: "Invalid JSON", data: {} }, 400);
     }
 
+    const { target: bodyTarget, timeoutMs: bodyTimeoutMs, clientId: bodyClientId } = body;
     const queryTarget = c.req.query("target");
     const queryClientId = c.req.query("clientId");
     const rawTarget = String(bodyTarget || queryTarget || "wifi").toLowerCase();
     const clientId = bodyClientId || queryClientId;
-    const priority = bodyPriority || "HIGH";
-    if (priority !== "LOW" && priority !== "NORMAL" && priority !== "HIGH") {
-      return c.json({ ok: false, message: "Invalid priority", data: {} }, 400);
-    }
-    if (
-      bodyPreemptRunning !== undefined &&
-      typeof bodyPreemptRunning !== "boolean"
-    ) {
-      return c.json(
-        { ok: false, message: "preemptRunning must be a boolean", data: {} },
-        400,
-      );
-    }
 
     let target = rawTarget;
     if (target === "cellular" || target === "mobile" || target === "data") {
@@ -169,8 +171,10 @@ export async function switchNetwork(c: Context) {
       { target, timeoutMs: checkTimeoutMs },
       timeout,
       clientId,
-      priority,
-      bodyPreemptRunning === true,
+      body.priority,
+      body.preemptRunning,
+      body.mode,
+      body.expectedRunningTaskId,
     );
 
     return c.json({
@@ -182,6 +186,9 @@ export async function switchNetwork(c: Context) {
       },
     });
   } catch (error) {
+    if (error instanceof TaskScheduleError) {
+      return c.json({ ok: false, message: error.message, data: {} }, error.status);
+    }
     const message = error instanceof Error ? error.message : String(error);
     console.error("[HTTP] Error creating network switch task:", error);
     return c.json({ ok: false, message, data: {} }, 500);

@@ -1,12 +1,12 @@
 {
   "name": "one-autojs6-mobile",
-  "version": "2.3.1",
+  "version": "2.4.0",
   "type": "module",
   "main": "src/client.ts",
   "scripts": {
     "dev": "tsx --no-cache src/client.ts",
     "start": "tsx --no-cache src/client.ts",
-    "test": "tsx test/config.test.ts && tsx test/device-screen-lock.test.ts && tsx test/scenario-bundle-loader.test.ts && tsx test/report-error.test.ts && tsx test/phone-health.test.ts && tsx test/task-queue.test.ts && tsx test/task-state.test.ts && tsx test/task-result-delivery.test.ts && tsx test/outbox-dispatcher.test.ts && tsx test/task-orchestrator.test.ts && tsx test/network-routing.test.ts && tsx test/network-change-monitor.test.ts && tsx test/mqtt-reconnect.test.ts && tsx test/adb-keyboard.test.ts && tsx test/autojs-engine.test.ts && tsx test/deployment.test.ts && tsx test/rtc-sidecar.test.ts && tsx test/remote-session.test.ts && tsx test/ops.test.ts && tsx test/supervisor.test.ts && node test/supervisor-rollback.integration.mjs",
+    "test": "tsx test/config.test.ts && tsx test/device-screen-lock.test.ts && tsx test/scenario-bundle-loader.test.ts && tsx test/report-error.test.ts && tsx test/phone-health.test.ts && tsx test/task-queue.test.ts && tsx test/task-state.test.ts && tsx test/task-result-delivery.test.ts && tsx test/outbox-dispatcher.test.ts && tsx test/task-orchestrator.test.ts && tsx --test test/local-task-bridge.test.ts && tsx test/network-routing.test.ts && tsx test/network-change-monitor.test.ts && tsx test/mqtt-reconnect.test.ts && tsx test/adb-keyboard.test.ts && tsx test/autojs-engine.test.ts && tsx test/deployment.test.ts && tsx test/rtc-sidecar.test.ts && tsx test/remote-session.test.ts && tsx test/ops.test.ts && tsx test/supervisor.test.ts && node test/supervisor-rollback.integration.mjs",
     "test:rtc-sidecar": "go -C rtc-sidecar test ./...",
     "test:network-routing:device": "tsx test/network-routing.device.ts",
     "build": "tsc",
@@ -14,8 +14,8 @@
   },
   "dependencies": {
     "@this-time-tech/rpa-core": "0.2.0",
-    "@this-time-tech/rpa-mobile-android": "0.2.0",
-    "@this-time-tech/rpa-mobile-protocol": "0.2.0",
+    "@this-time-tech/rpa-mobile-android": "0.3.0",
+    "@this-time-tech/rpa-mobile-protocol": "0.3.0",
     "dotenv": "^16.4.7",
     "mqtt": "^5.10.3",
     "ws": "^8.21.1"

@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import mqtt from "mqtt";
+import { LocalTaskBridge } from "./local-task-bridge.js";
 
 import { AdbKeyboardManager } from "./adb-keyboard.js";
 import { AutoJsRunner, createSuRootCommandPort } from "./autojs-runner.js";
@@ -236,6 +237,10 @@ observerRunner = new DeviceEventObserverRunner({
 });
 
 let remoteSessionPeer: RemoteSessionPeer | null = null;
+const localBridge = new LocalTaskBridge(
+  path.join(process.env.HOME || mobileRoot, ".one-autojs6-private"),
+  deviceId, rawConfig, config.security.allowedScriptIds, outboxDispatcher,
+);
 const taskOrchestrator = new TaskOrchestrator({
   deviceId,
   allowedScriptIds: config.security.allowedScriptIds,
@@ -245,7 +250,9 @@ const taskOrchestrator = new TaskOrchestrator({
   stateDirectory,
   sharedStateDirectory,
   rawConfig,
-  resultSink: outboxDispatcher,
+  resultSink: localBridge,
+  scenarioPort: localBridge,
+  isExclusiveTask: id => localBridge.isExclusive(id),
   autoJsRunner,
   onStateSnapshot: (snapshot) => reporter.publishTaskStateSnapshot(snapshot),
   networkRouting: networkRoutingManager,
@@ -389,7 +396,7 @@ mqttClient.on("message", (topic, payload, packet) => {
         .catch((error) => console.error("[REMOTE] Failed to process remote-session invitation", error));
       return;
     }
-    void taskOrchestrator.submitTask(value);
+    if (!packet.retain && localBridge.permitsRemote(value)) void taskOrchestrator.submitTask(value);
   } catch (error) {
     console.warn("[MQTT] Ignored non-JSON management payload", error);
   }
@@ -426,6 +433,7 @@ process.once("exit", () => {
   phoneHealthReporter.stop();
 });
 
+await localBridge.listen(taskOrchestrator);
 mqttClient.connect();
 startDeviceReporting();
 

@@ -2,6 +2,8 @@ import type { Context } from "hono";
 import { AutojsService } from "../service/autojs.service.js";
 import {
   isValidTrustedScriptId,
+  TaskScheduleError,
+  type TaskMode,
   type TaskPriority,
 } from "../service/node-server.service.js";
 
@@ -34,6 +36,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  *           schema:
  *             type: object
  *             required: [scriptId]
+ *             dependentRequired:
+ *               expectedRunningTaskId: [mode]
+ *             not:
+ *               required: [mode]
+ *               anyOf:
+ *                 - required: [priority]
+ *                 - required: [preemptRunning]
  *             properties:
  *               scriptId:
  *                 type: string
@@ -46,13 +55,21 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  *                 description: 任务总超时秒数
  *               clientId:
  *                 type: string
+ *               mode:
+ *                 type: string
+ *                 enum: [IMMEDIATE, NEXT, QUEUE]
+ *                 description: 仅限认证 MQTT 直发，与 priority、preemptRunning 互斥
+ *               expectedRunningTaskId:
+ *                 type: string
+ *                 pattern: '^(idle|[A-Za-z0-9_-]{8,100})$'
+ *                 description: 需要同时指定 mode；由手机检查当前运行任务，idle 表示要求空闲
  *               priority:
  *                 type: string
  *                 enum: [LOW, NORMAL, HIGH]
  *                 description: 网络切换默认 HIGH，其余默认 NORMAL
  *               preemptRunning:
  *                 type: boolean
- *                 default: false
+ *                 description: 仅旧协议，默认 false
  *     responses:
  *       200:
  *         description: Broker 已确认异步下发
@@ -60,6 +77,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  *         description: 请求参数错误
  *       401:
  *         description: Bearer Token 缺失或错误
+ *       409:
+ *         description: 已配置 Node Server，禁止自动降级或绕行
  *
  * @param c Hono 请求上下文。
  * @returns 统一响应信封。
@@ -71,10 +90,12 @@ export async function createTask(c: Context) {
       params?: Record<string, unknown>;
       timeout?: number | string;
       clientId?: string;
+      mode?: TaskMode;
+      expectedRunningTaskId?: string;
       priority?: TaskPriority;
       preemptRunning?: boolean;
-    }>();
-    if (!isValidTrustedScriptId(body.scriptId)) {
+    }>().catch(() => null);
+    if (!body || !isValidTrustedScriptId(body.scriptId)) {
       return c.json(
         {
           ok: false,
@@ -109,34 +130,6 @@ export async function createTask(c: Context) {
         400,
       );
     }
-    if (
-      body.priority !== undefined &&
-      body.priority !== "LOW" &&
-      body.priority !== "NORMAL" &&
-      body.priority !== "HIGH"
-    ) {
-      return c.json(
-        {
-          ok: false,
-          message: "priority must be LOW, NORMAL, or HIGH",
-          data: {},
-        },
-        400,
-      );
-    }
-    if (
-      body.preemptRunning !== undefined &&
-      typeof body.preemptRunning !== "boolean"
-    ) {
-      return c.json(
-        {
-          ok: false,
-          message: "preemptRunning must be a boolean",
-          data: {},
-        },
-        400,
-      );
-    }
     const defaultTimeout = body.scriptId === "device.screen.lock" ? "15" : "120";
     const timeout = Number.parseInt(
       String(body.timeout || defaultTimeout),
@@ -148,7 +141,9 @@ export async function createTask(c: Context) {
       timeout,
       body.clientId,
       body.priority,
-      body.preemptRunning === true,
+      body.preemptRunning,
+      body.mode,
+      body.expectedRunningTaskId,
     );
     return c.json({
       ok: true,
@@ -156,6 +151,9 @@ export async function createTask(c: Context) {
       data: task,
     });
   } catch (error) {
+    if (error instanceof TaskScheduleError) {
+      return c.json({ ok: false, message: error.message, data: {} }, error.status);
+    }
     const message = error instanceof Error ? error.message : String(error);
     console.error("[HTTP] Error creating trusted task:", error);
     return c.json({ ok: false, message, data: {} }, 500);
