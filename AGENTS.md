@@ -2,6 +2,12 @@
 
 Read and follow `.agents/AGENTS.md` for the project-specific task, JSDoc, Swagger and response-envelope rules.
 
+## Public boundary
+
+- Keep private scenario implementations, names, app identifiers and examples out of all tracked content, Git refs, commit messages and CI output. Use neutral fixtures.
+- On a fresh clone, enable the local checks with `git config --local core.hooksPath .githooks`. Check unpublished history with `node scripts/check-public-boundary.mjs history` before pushing.
+- Never print matched content. CI is a backstop, not a replacement for checking before publication.
+
 ## Text and line endings
 
 - All repository text files must be UTF-8 without BOM and use LF line endings.
