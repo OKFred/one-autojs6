@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -289,14 +290,34 @@ func run(path string) (totals, error) {
 }
 
 /**
+ * Termux may run the ELF through Android's linker with a duplicate executable path.
+ * @param args Raw argument vector, including argv[0].
+ * @param android Whether this is an Android build.
+ * @returns One configuration path or the empty string on ambiguity.
+ */
+func configPath(args []string, android bool) string {
+	if len(args) == 2 {
+		return args[1]
+	}
+	if android && len(args) == 3 && filepath.IsAbs(args[1]) {
+		self, err := filepath.Abs(args[0])
+		if err == nil && self == args[1] {
+			return args[2]
+		}
+	}
+	return ""
+}
+
+/**
  * Use a single configuration argument. Never emit credentials, addresses, SDP or frame data.
  * @returns Process exit status.
  */
 func main() {
-	if len(os.Args) != 2 {
+	path := configPath(os.Args, runtime.GOOS == "android")
+	if path == "" {
 		os.Exit(2)
 	}
-	stats, err := run(os.Args[1])
+	stats, err := run(path)
 	if err != nil && !errors.Is(err, errStop) {
 		os.Exit(1)
 	}

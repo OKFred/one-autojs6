@@ -18,6 +18,25 @@ Android arm64 与本仓库现有发布脚本使用相同的链接参数，以兼
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -mod=readonly -buildvcs=false -trimpath -ldflags='-checklinkname=0 -s -w' -o /tmp/iphone-publish ./cmd/iphone-publish
 ```
 
+Termux 的动态链接器有时会在首个参数重复传入可执行文件的绝对路径。仅 Android 构建识别与当前启动路径完全一致的副本，其余多余参数均拒绝。
+
+### 合成图回环验收
+
+使用 `mobile/iphone-media` 生成并校验的四秒灰阶测试图转码结果，命名为 `encoded.bin`。禁止使用真实屏幕素材。在开发机上将 `IPHONE_MEDIA_DIR` 指向合成样例的绝对目录，再运行上面的 Go 测试。交叉编译测试程序时使用以下命令。
+
+```sh
+GOOS=android GOARCH=arm64 CGO_ENABLED=0 go test -mod=readonly -c -trimpath -ldflags='-checklinkname=0 -s -w' -o /tmp/iphone-publish.test ./cmd/iphone-publish
+```
+
+在专用 Android 上，将测试程序与合成样例放入 Termux 本人的 0700 目录，程序权限 0700，样例 0600。在该目录单次执行以下命令。
+
+```sh
+env -i HOME="$HOME" PREFIX="$PREFIX" PATH="$PREFIX/bin:/system/bin" TMPDIR="$PREFIX/tmp" \
+  /system/bin/sh -c 'IPHONE_MEDIA_DIR="$PWD" ./iphone-publish.test -test.v -test.run "^TestMediaBridgeLoopback$" -test.timeout 30s'
+```
+
+测试在设备本机建立临时 WSS 与 WebRTC 会话，逐帧检查 RTP 时间戳和内容，检查无音轨和数据通道，收到全部 60 帧后才关闭测试输入。实际使用时 EOF 会直接结束，不能保证最后一个 UDP 包已到达对端。直播结束与业务回执分开判断。
+
 ## 宿主约定
 
 - 由宿主以 `iphone-publish <私有配置文件路径>` 启动一次进程，并用二进制管道提供标准输入。禁止将凭据放在命令行、URL、日志或版本库中。
