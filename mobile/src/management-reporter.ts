@@ -79,6 +79,7 @@ export interface ManagementReporterOptions {
   usesMqttReporting: boolean;
   usesHttpReporting: boolean;
   httpBaseUrl?: string;
+  fetchImpl?: typeof fetch;
   reportToken?: string;
   requestTimeoutMs: number;
   eventsConfig: Autojs6Config["events"];
@@ -132,7 +133,8 @@ export class ManagementReporter {
   ): Promise<void> {
     const { usesHttpReporting, httpBaseUrl, reportToken, requestTimeoutMs } = this.opts;
     if (!usesHttpReporting || !httpBaseUrl || !reportToken) return;
-    const response = await fetch(`${httpBaseUrl}/report/${kind}`, {
+    const post = this.opts.fetchImpl ?? fetch;
+    const response = await post(`${httpBaseUrl}/report/${kind}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Device-Token": reportToken },
       body: JSON.stringify(payload),

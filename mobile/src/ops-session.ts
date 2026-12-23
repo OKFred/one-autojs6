@@ -1,4 +1,5 @@
 import WebSocket, { type RawData } from "ws";
+import type { GateVisitor } from "./gate-visitor.js";
 
 import { DeviceOpsExecutor } from "./ops-executor.js";
 import {
@@ -35,6 +36,7 @@ export interface DeviceOpsSessionManagerOptions {
   deviceId: string;
   reportToken: string;
   allowedWsOrigins: string[];
+  gateVisitor?: GateVisitor;
   executor: DeviceOpsExecutor;
   isDeploymentBlocked: () => boolean;
   isRemoteControlBlocked?: () => boolean;
@@ -408,6 +410,8 @@ export class DeviceOpsSessionManager {
     if (session.closed || session.command.expiresAt <= this.now()) return;
     const socket = new WebSocket(session.command.wsUrl, [AUTOJS6_OPS_SUBPROTOCOL], {
       headers: { Authorization: `Device ${this.options.reportToken}` },
+      createConnection: this.options.gateVisitor?.connect,
+      followRedirects: false,
       maxPayload: OPS_MAX_FRAME_BYTES,
       handshakeTimeout: 15_000,
       perMessageDeflate: false,
@@ -512,7 +516,10 @@ export class DeviceOpsSessionManager {
       return;
     }
     const origin = new URL(command.wsUrl).origin;
-    if (!this.options.allowedWsOrigins.includes(origin)) {
+    if (
+      !this.options.allowedWsOrigins.includes(origin) ||
+      (this.options.gateVisitor && !this.options.gateVisitor.acceptsSession(command.wsUrl, command.sessionId))
+    ) {
       await this.event(
         command,
         "REJECTED",
