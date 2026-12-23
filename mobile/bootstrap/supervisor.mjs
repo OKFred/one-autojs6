@@ -261,6 +261,7 @@ function childEnvironment(descriptor, readyFile) {
     "EMQX_PORT",
     "AUTOJS6_REPORT_URL",
     "AUTOJS6_REPORT_TOKEN",
+    "AUTOJS6_GATE_VISITOR_PORT",
   ]);
   for (const key of protectedManagementKeys) {
     if (Object.hasOwn(environmentSecrets, key)) {

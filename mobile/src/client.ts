@@ -10,6 +10,7 @@ import { AutoJsRunner, createSuRootCommandPort } from "./autojs-runner.js";
 import { loadConfig, resolveReportChannels } from "./config.js";
 import { DeploymentManager } from "./deployment-manager.js";
 import { collectDeviceInfo } from "./device-info.js";
+import { createGateVisitor } from "./gate-visitor.js";
 import {
   buildDeviceManagementTopics,
   buildPresencePayload,
@@ -65,6 +66,11 @@ if (!mqttUsername || !mqttHost) {
 }
 
 const { config, rawConfig, configPath } = loadConfig();
+const gateVisitor = createGateVisitor(
+  process.env.AUTOJS6_GATE_VISITOR_PORT,
+  process.env.AUTOJS6_REPORT_URL,
+  config.report.httpBaseUrl,
+);
 const deviceId = config.deviceId || mqttUsername;
 if (!/^[A-Za-z0-9._:-]{1,100}$/.test(deviceId)) {
   throw new Error("deviceId may only contain letters, numbers, dot, underscore, colon and hyphen");
@@ -161,6 +167,7 @@ const reporter = new ManagementReporter({
   usesMqttReporting,
   usesHttpReporting,
   httpBaseUrl: config.report.httpBaseUrl,
+  fetchImpl: gateVisitor?.fetch,
   reportToken,
   requestTimeoutMs: config.report.requestTimeoutMs,
   eventsConfig: config.events,
@@ -212,6 +219,7 @@ const outboxDispatcher = new TaskResultOutboxDispatcher({
     publishMqtt: (result) => reporter.publishMqttWithAck(topics.results, result, false),
     postHttpCallback: createHttpTaskCallbackPoster({
       trustedHttpBaseUrl: config.report.httpBaseUrl,
+      fetchImpl: gateVisitor?.fetch,
       reportToken,
       requestTimeoutMs: config.report.requestTimeoutMs,
     }),
@@ -272,6 +280,7 @@ const opsSessionManager = new DeviceOpsSessionManager({
   deviceId,
   reportToken: reportToken || "",
   allowedWsOrigins: config.ops.allowedWsOrigins,
+  gateVisitor,
   executor: opsExecutor,
   isDeploymentBlocked: () => taskOrchestrator.isDeploymentBlocked(),
   isRemoteControlBlocked: () =>
@@ -304,6 +313,7 @@ remoteSessionPeer = config.remoteControl.enabled
 
 const deploymentManager = new DeploymentManager({
   deviceId,
+  fetchArtifact: gateVisitor?.fetch,
   rootDirectory: deploymentRootDirectory,
   hooks: {
     blockTaskIntake: (deploymentId) => {

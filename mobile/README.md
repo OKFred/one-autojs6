@@ -98,6 +98,28 @@ AUTOJS6_REPORT_URL=https://example.com/api/v1/admin/mobile/device
 
 令牌由管理端“设备状态”抽屉生成或重置，明文只显示一次，不应写入 `autojs6-config.json` 或日志。
 
+### 可选的本机 TCP 转发
+
+当设备需要通过本机 frp visitor 访问管理服务时，先单独启动仅监听 IPv4 回环地址的 TCP 转发。
+在 `device/management.env` 中设置设备上报地址及本地监听端口，另在环境配置中将
+`ops.allowedWsOrigins` 设为同一主机的 WSS 源，例如 `["wss://gate.example"]`。
+
+```text
+AUTOJS6_REPORT_URL=https://gate.example/api/v1/admin/mobile/device
+AUTOJS6_GATE_VISITOR_PORT=18443
+```
+
+启用后，管理上报、任务回调、短期运维与发布归档下载仅连接 `127.0.0.1:18443`。
+TLS 仍按原域名发送 SNI 并校验证书。设备端保留 Host、路径及签名查询串，拒绝异源请求和重定向。
+发布及场景包应在同一 HTTPS 源上生成 S3 路径式预签名 GET 地址，路径为
+`/<bucket>/mobile-client/releases/<version>/<sha256>.tar.gz` 或
+`/<bucket>/mobile-client/scenarios/<id>/<version>/<sha256>.tar.gz`。
+下载请求不附带设备令牌。上游专用入口也应只允许上述设备接口和签名归档，拒绝管理网页、登录及其他 API。
+
+端口允许 1024–65535。部署配置不能覆盖设备管理地址或接管该端口。
+转发不可用时请求失败，不回退到普通网络。删除端口变量并重启客户端可恢复默认连接方式。
+此选项不会调整系统代理、DNS、MQTT、SSH 或独立远程控制中继。
+
 ## 短期设备运维 WSS
 
 日常前台任务仍通过 MQTT v2 可信脚本队列执行。启用 `ops.enabled` 后，客户端额外订阅
