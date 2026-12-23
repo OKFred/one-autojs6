@@ -6,7 +6,7 @@ import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
-import { WebSocketServer } from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import { createGateVisitor } from "../src/gate-visitor.js";
 import { DeviceOpsExecutor } from "../src/ops-executor.js";
 import { DeviceOpsSessionManager } from "../src/ops-session.js";
@@ -42,12 +42,13 @@ for (const invalid of [
 assert.throws(() => createGateVisitor("18443", base, base + "/other"), /endpoint/);
 
 /** Create a one-use certificate, keeping the private key only in test process memory. */
-function certificate() {
+function certificate(isCA = true) {
   const gitOpenSSL = path.join(process.env.ProgramFiles || "", "Git", "usr", "bin", "openssl.exe");
   const openssl = process.platform === "win32" && fs.existsSync(gitOpenSSL) ? gitOpenSSL : "openssl";
   const pem = execFileSync(openssl, [
     "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
     "-subj", "/CN=gate.example", "-addext", "subjectAltName=DNS:gate.example",
+    "-addext", "basicConstraints=critical,CA:" + (isCA ? "TRUE" : "FALSE"),
     "-keyout", "-", "-out", "-",
   ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const cert = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)?.[0];
@@ -88,12 +89,41 @@ try {
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const port = String(address.port);
-  const visitor = createGateVisitor(port, base, base)!;
-  await assert.rejects(visitor.fetch(report, post), /self.signed|certificate/i);
-  tls.setDefaultCACertificates([keys.cert]);
-  const wrong = base.replace("gate.example", "wrong.example");
+  const platform = createGateVisitor(port, base, base)!;
+  await assert.rejects(platform.fetch(report, post), /self.signed|certificate/i);
+  const ca = path.join(state, "visitor-ca.pem");
+  for (const invalid of ["", "relative.pem", state, ca]) {
+    assert.throws(() => createGateVisitor(port, base, base, invalid), /CA file/);
+  }
+  for (const invalid of ["invalid", certificate(false).cert, keys.cert + "\n" + keys.cert]) {
+    fs.writeFileSync(ca, invalid, { mode: 0o600 });
+    assert.throws(() => createGateVisitor(port, base, base, ca), /CA file/);
+  }
+  fs.writeFileSync(ca, certificate().cert);
+  const untrusted = createGateVisitor(port, base, base, ca)!;
+  await assert.rejects(untrusted.fetch(report, post), /self.signed|certificate/i);
   await assert.rejects(
-    createGateVisitor(port, wrong, wrong)!.fetch(wrong + "/report/presence", post),
+    once(new WebSocket(wsUrl, { createConnection: untrusted.connect }), "open"),
+    /self.signed|certificate/i,
+  );
+  fs.writeFileSync(ca, keys.cert);
+  if (process.getuid) {
+    fs.chmodSync(ca, 0o666);
+    assert.throws(() => createGateVisitor(port, base, base, ca), /CA file/);
+    fs.chmodSync(ca, 0o600);
+    const link = path.join(state, "symlink.pem");
+    fs.symlinkSync(ca, link);
+    assert.throws(() => createGateVisitor(port, base, base, link), /CA file/);
+  }
+  const visitor = createGateVisitor(port, base, base, ca)!;
+  const wrong = base.replace("gate.example", "wrong.example");
+  const mismatch = createGateVisitor(port, wrong, wrong, ca)!;
+  await assert.rejects(
+    mismatch.fetch(wrong + "/report/presence", post),
+    { code: "ERR_TLS_CERT_ALTNAME_INVALID" },
+  );
+  await assert.rejects(
+    once(new WebSocket(wsUrl.replace("gate.example", "wrong.example"), { createConnection: mismatch.connect }), "open"),
     { code: "ERR_TLS_CERT_ALTNAME_INVALID" },
   );
   assert.equal(received.length, 0);
@@ -156,12 +186,13 @@ try {
   assert.equal(upgrade.headers.authorization, "Device fixture");
   const [hello] = await once(socket, "message", { signal: socketSignal });
   assert.equal(JSON.parse(hello.toString()).type, "hello");
+  await assert.rejects(platform.fetch(report, post), /self.signed|certificate/i);
+  assert.deepEqual(tls.getCACertificates(), previous);
   console.log("Gate visitor HTTPS, signed download and WSS checks passed");
 } finally {
   await manager?.close("TEST_COMPLETE", "Test complete");
   for (const peer of ws.clients) peer.terminate();
   ws.close();
   server.close();
-  tls.setDefaultCACertificates(previous);
   fs.rmSync(state, { recursive: true, force: true });
 }

@@ -1,5 +1,8 @@
+import { X509Certificate } from "node:crypto";
+import fs from "node:fs";
 import https from "node:https";
 import { isIP } from "node:net";
+import path from "node:path";
 import { Readable } from "node:stream";
 import tls from "node:tls";
 
@@ -15,16 +18,48 @@ const reports = new Set(["presence", "info", "event", "deployment", "network-rou
 const archivePath = /^\/[a-z0-9.-]+\/mobile-client\/(?:releases|scenarios\/[\w.-]+)\/[\w.+%-]+\/[a-f0-9]{64}\.tar\.gz$/;
 
 /**
+ * Load one dedicated CA at startup without changing trust for other connections.
+ * @param file Absolute path managed by the device owner.
+ * @returns The validated PEM certificate.
+ */
+function readVisitorCa(file: string): string {
+  const invalid = new Error("Invalid or unprotected gate visitor CA file");
+  if (!path.isAbsolute(file)) throw invalid;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 64 * 1024) throw invalid;
+    if (process.getuid && ((stat.uid !== process.getuid() && stat.uid !== 0) || (stat.mode & 0o022))) {
+      throw invalid;
+    }
+    const pem = fs.readFileSync(fd, "utf8").trim();
+    if (!/^-----BEGIN CERTIFICATE-----[\r\nA-Za-z0-9+/=]+-----END CERTIFICATE-----$/.test(pem)) {
+      throw invalid;
+    }
+    const certificate = new X509Certificate(pem);
+    if (!certificate.ca) throw invalid;
+    return certificate.toString();
+  } catch {
+    throw invalid;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/**
  * Bind device management to a single local TCP visitor, preserving the remote TLS identity.
  * @param port Device-owned visitor port. Omit to retain the normal transport.
  * @param reportUrl Device-owned HTTPS reporting base, independent of deployment overrides.
  * @param effectiveReportUrl Resolved reporting base used by the running release.
+ * @param caFile Optional device-owned private CA for this visitor's HTTPS and WSS sockets.
  * @returns A scoped transport, or undefined when the feature is disabled.
  */
 export function createGateVisitor(
   port: string | undefined,
   reportUrl: string | undefined,
   effectiveReportUrl: string | undefined,
+  caFile?: string,
 ): GateVisitor | undefined {
   if (port === undefined) return undefined;
   if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535) {
@@ -47,11 +82,13 @@ export function createGateVisitor(
   }
   const mobile = prefix + "/admin/mobile";
   const wsBase = "wss://" + target.host + mobile + "/device-ops/ws/";
+  const ca = caFile === undefined ? undefined : readVisitorCa(caFile);
   const connect = () =>
     tls.connect({
       host: "127.0.0.1",
       port: Number(port),
       servername: target.hostname,
+      ca,
       rejectUnauthorized: true,
     });
 

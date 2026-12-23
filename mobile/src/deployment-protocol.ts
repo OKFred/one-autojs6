@@ -180,6 +180,7 @@ export function parseDeviceDeploymentCommand(
     "AUTOJS6_REPORT_URL",
     "AUTOJS6_REPORT_TOKEN",
     "AUTOJS6_GATE_VISITOR_PORT",
+    "AUTOJS6_GATE_VISITOR_CA_FILE",
   ]);
   if (
     environment.requiredSecretKeys.some((key) => protectedSecretKeys.has(key))

@@ -70,6 +70,7 @@ const gateVisitor = createGateVisitor(
   process.env.AUTOJS6_GATE_VISITOR_PORT,
   process.env.AUTOJS6_REPORT_URL,
   config.report.httpBaseUrl,
+  process.env.AUTOJS6_GATE_VISITOR_CA_FILE,
 );
 const deviceId = config.deviceId || mqttUsername;
 if (!/^[A-Za-z0-9._:-]{1,100}$/.test(deviceId)) {
