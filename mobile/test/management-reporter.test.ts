@@ -84,6 +84,25 @@ function fixture(overrides: Partial<ManagementReporterOptions> = {}) {
   await assert.rejects(reporter.publishDeploymentEvent(event));
 }
 
+{
+  const { reporter, broker, sent, http } = fixture({ taskStateMqttConsumer: true });
+  broker.ack = (cb) => {
+    broker.emit("packetreceive", { cmd: "puback", reasonCode: 16, messageId: 7 });
+    cb(undefined, { messageId: 7 });
+  };
+  reporter.publishOnlinePresence();
+  reporter.publishStaticDeviceInfo();
+  reporter.publishNetworkRoutingStatus({} as Parameters<typeof reporter.publishNetworkRoutingStatus>[0]);
+  reporter.publishTaskStateSnapshot(idle);
+  await tick();
+  assert.deepEqual(http.map((x) => x.kind).sort(), ["info", "network-routing", "presence", "task-state"]);
+  assert.ok(sent.every((x) => x.retain));
+  assert.deepEqual(http.map((x) => x.payload).sort(), sent.map((x) => x.payload).sort());
+  // A standalone readiness probe checks broker storage, not the presence of live readers.
+  await reporter.publishMqttWithAck(topics.info, {}, true);
+  assert.equal(http.length, 4);
+}
+
 for (const reason of ["close", "timeout", "no-consumer", "throw"]) {
   const { reporter, broker, http } = fixture();
   let late!: Ack;

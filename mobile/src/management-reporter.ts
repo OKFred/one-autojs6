@@ -128,6 +128,7 @@ export class ManagementReporter {
    * @param payload Serializable report.
    * @param retain Whether late subscribers should receive the latest state.
    * @param qos Requested delivery level, promoted to at least QoS 1.
+   * @param requireSubscriber Treat a broker's explicit no-match as a failed delivery.
    * @returns Resolves only after broker acknowledgement.
    */
   publishMqttWithAck(
@@ -135,6 +136,7 @@ export class ManagementReporter {
     payload: unknown,
     retain: boolean,
     qos: 0 | 1 | 2 = this.opts.mqttQos,
+    requireSubscriber = !retain,
   ): Promise<void> {
     if (!this.opts.mqttClient.connected) {
       return Promise.reject(new Error("MQTT client is disconnected"));
@@ -154,7 +156,7 @@ export class ManagementReporter {
           (error, packet) => {
             const unmatched = !!packet?.messageId && this.noSubscribers.delete(packet.messageId);
             if (error) return finish("MQTT_PUBLISH_FAILED");
-            if (unmatched && !retain) return finish("MQTT_NO_SUBSCRIBERS");
+            if (unmatched && requireSubscriber) return finish("MQTT_NO_SUBSCRIBERS");
             finish();
           });
       } catch {
@@ -209,7 +211,8 @@ export class ManagementReporter {
     const { usesMqttReporting, usesHttpReporting } = this.opts;
     const sent = await deliverMqttFirst({
       mqtt: usesMqttReporting
-        ? () => this.publishMqttWithAck(topic, payload, retain)
+        // Retention covers late readers, but does not refresh an HTTP-only live view.
+        ? () => this.publishMqttWithAck(topic, payload, retain, this.opts.mqttQos, !retain || usesHttpReporting)
         : undefined,
       http: usesHttpReporting ? () => {
         if (usesMqttReporting) console.warn(`[REPORT] HTTPS fallback: ${kind}`);

@@ -89,7 +89,7 @@ v2 客户端没有远程 JavaScript/Shell 执行实现，也不订阅旧公共�
 - Presence 每 60 秒上报一次，只包含状态和时间；MQTT retained + Will 支持 Node 立即判定异常离线。
 - Device Info 在每个进程中只采集一次。重连会重发内存缓存，不会重复读取 IMEI、序列号等敏感标识。
 - IMEI 会尝试读取最多四个卡槽并去重；读取失败标记为 `unavailable`，不会阻止客户端运行。
-- Node 模式使用 `report.transport=mqtt`。存在设备管理 URL 或显式选择 `both` 时，心跳、设备信息、事件、网络分流状态和部署回执优先通过 MQTT（至少 QoS 1）投递。断线、发布失败或 5 秒未确认时才使用带设备令牌的 HTTPS。两路共用同一消息，迟到的投递依靠原有标识幂等处理。
+- Node 模式使用 `report.transport=mqtt`。存在设备管理 URL 或显式选择 `both` 时，心跳、设备信息、事件、网络分流状态和部署回执优先通过 MQTT（至少 QoS 1）投递。断线、发布失败、Broker 明确返回无匹配订阅者（包括 retained 消息）或 5 秒未确认时才使用带设备令牌的 HTTPS。两路共用同一消息，迟到的投递依靠原有标识幂等处理。
 - 无 MQTT 消费者的 Worker 应配置 `report.transport=http` 和 `AUTOJS6_REPORT_TOKEN`。设备管理订阅和升级就绪检查仍需 MQTT；只提供 MQTT 的独立遥测和运维主题不改道。
 
 HTTPS 地址应指向设备业务根路径，例如：
