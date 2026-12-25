@@ -116,10 +116,11 @@ async function flushMicrotasks(): Promise<void> {
   assert.deepEqual(mqttDelivered, ["task_offline_01"]);
 }
 
-// 3. 含 callbackUrl 时以 HTTP 回调为权威确认通道；并发投递同一 taskId 幂等去重
+// 3. MQTT 确认后跳过回调；双通道失败时保留终态，重放时仍优先 MQTT。
 {
   const storage = createInMemoryOutboxStorage();
   let httpShouldFail = true;
+  let mqttShouldFail = false;
   let mqttAttempts = 0;
   let httpAttempts = 0;
 
@@ -131,6 +132,7 @@ async function flushMicrotasks(): Promise<void> {
       isMqttReady: () => true,
       publishMqtt: async () => {
         mqttAttempts += 1;
+        if (mqttShouldFail) throw new Error("broker unavailable");
       },
       postHttpCallback: async () => {
         httpAttempts += 1;
@@ -152,12 +154,17 @@ async function flushMicrotasks(): Promise<void> {
   await flushMicrotasks();
 
   assert.equal(mqttAttempts, 1);
+  assert.equal(httpAttempts, 0);
+  assert.equal(storage.has("task_cb_auth_01"), false);
+
+  mqttShouldFail = true;
+  dispatcher.recordAndDispatch({
+    request: makeRequest("task_cb_retry", "https://gate.example.test/callback"),
+    startedAt: 1_000, status: "SUCCESS", code: "OK", message: "Done",
+  });
+  await flushMicrotasks();
   assert.equal(httpAttempts, 1);
-  assert.equal(
-    storage.has("task_cb_auth_01"),
-    true,
-    "MQTT alone must not delete entry when callbackUrl requires HTTP authority",
-  );
+  assert.equal(storage.has("task_cb_retry"), true);
 
   // 切换到 HTTP 可用，并模拟同一条目并发重放幂等保护
   httpShouldFail = false;
@@ -204,6 +211,7 @@ async function flushMicrotasks(): Promise<void> {
 
   const replaySummary = await dispatcher.replay();
   assert.equal(replaySummary.delivered, 1);
+  assert.equal(httpAttempts, 2);
   assert.equal(storage.size(), 0);
 }
 

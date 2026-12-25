@@ -6,6 +6,7 @@
   },
   "report": {
     "transport": "mqtt",
+    "taskStateMqttConsumer": false,
     "httpBaseUrl": "https://example.com/api/v1/admin/mobile/device",
     "requestTimeoutMs": 15000,
     "heartbeatSeconds": 60

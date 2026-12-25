@@ -61,6 +61,7 @@ export interface Autojs6Config {
   };
   report: {
     transport: "mqtt" | "http" | "both";
+    taskStateMqttConsumer?: boolean;
     httpBaseUrl?: string;
     requestTimeoutMs: number;
     heartbeatSeconds: number;
@@ -162,7 +163,7 @@ export const DEFAULT_CONFIG: Autojs6Config = {
 };
 
 /**
- * 解析设备上报通道；supervisor 注入的管理 URL 不受环境模板关闭。
+ * 解析可用通道；管理 URL 仅提供兜底能力，不要求并行上报。
  *
  * @param transport 环境模板声明的上报模式。
  * @param managementReportUrl supervisor 注入的设备级 HTTPS 上报地址。
@@ -408,6 +409,7 @@ export function loadConfig(): {
             : DEFAULT_CONFIG.mqtt.sessionExpirySeconds,
       },
       report: {
+        taskStateMqttConsumer: report.taskStateMqttConsumer === true,
         transport:
           report.transport === "http" || report.transport === "both"
             ? report.transport

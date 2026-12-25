@@ -8,7 +8,7 @@ import {
   type DeviceTaskResult,
   type TaskStatus,
 } from "./protocol.js";
-import { deliverPersistedTaskResult } from "./task-result-delivery.js";
+import { deliverMqttFirst } from "./task-result-delivery.js";
 
 /** Outbox 条目默认最大保留时长（24 小时）。 */
 export const RESULT_OUTBOX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -238,6 +238,7 @@ export function createHttpTaskCallbackPoster(options: {
     }
     const response = await fetchFn(callbackUrl, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         "X-Device-Token": options.reportToken,
@@ -313,8 +314,7 @@ export class TaskResultOutboxDispatcher {
         (this.transport.isMqttReady ? this.transport.isMqttReady() : true);
       const publishMqtt = this.transport.publishMqtt;
       const postHttp = this.transport.postHttpCallback;
-      const delivered = await deliverPersistedTaskResult({
-        callbackRequired: Boolean(entry.callbackUrl),
+      const delivered = await deliverMqttFirst({
         mqtt:
           mqttReady && publishMqtt
             ? () => publishMqtt(entry.result)

@@ -167,6 +167,7 @@ const reporter = new ManagementReporter({
   topics,
   usesMqttReporting,
   usesHttpReporting,
+  taskStateMqttConsumer: config.report.taskStateMqttConsumer,
   httpBaseUrl: config.report.httpBaseUrl,
   fetchImpl: gateVisitor?.fetch,
   reportToken,
@@ -179,13 +180,16 @@ const reporter = new ManagementReporter({
 });
 
 const rootCommandPort = createSuRootCommandPort();
+let reportingStarted = false;
 const networkRoutingManager = new NetworkRoutingManager(sharedStateDirectory, {
   readRoot: rootCommandPort.readRoot,
   runRoot: rootCommandPort.runRoot,
   reconnectManagement: () => forceReconnectMqtt(mqttClient),
   probe: curlProbe,
   now: () => Date.now(),
-  reportStatus: (status) => reporter.publishNetworkRoutingStatus(status),
+  reportStatus: (status) => {
+    if (reportingStarted) reporter.publishNetworkRoutingStatus(status);
+  },
 });
 const networkChangeMonitor = new AndroidNetworkChangeMonitor(
   () => networkRoutingManager.checkDrift("NETWORK_CHANGE"),
@@ -332,6 +336,7 @@ const deploymentManager = new DeploymentManager({
 });
 
 let mqttConnectionHandled = false;
+let heartbeatTimer: NodeJS.Timeout | null = null;
 let deploymentIntakeChain = Promise.resolve();
 let remoteSessionIntakeChain = Promise.resolve();
 
@@ -358,9 +363,13 @@ function handleMqttConnect(): void {
       .reportDeploymentReady()
       .catch((readyError) => console.error("[DEPLOYMENT] Health report failed", readyError));
   });
-  reporter.publishOnlinePresence();
-  networkRoutingManager.reportCurrentStatus();
-  reporter.publishStaticDeviceInfo();
+  if (reportingStarted) {
+    reporter.publishOnlinePresence();
+    networkRoutingManager.reportCurrentStatus();
+    reporter.publishStaticDeviceInfo();
+  } else {
+    startDeviceReporting();
+  }
   void outboxDispatcher.replay();
 }
 
@@ -415,16 +424,14 @@ mqttClient.on("message", (topic, payload, packet) => {
 
 mqttClient.on("error", (error) => console.error("[MQTT] Connection error", error));
 
-let observersStarted = false;
-let heartbeatTimer: NodeJS.Timeout | null = null;
-
+/** Start once on the first broker connection or after the startup grace period. */
 function startDeviceReporting(): void {
-  if (!observersStarted) {
-    observersStarted = true;
-    void observerRunner
-      ?.apply()
-      .catch((error) => console.error("[EVENT] Failed to start configured observers", error));
-  }
+  if (reportingStarted) return;
+  reportingStarted = true;
+  void observerRunner
+    ?.apply()
+    .catch((error) => console.error("[EVENT] Failed to start configured observers", error));
+  networkRoutingManager.reportCurrentStatus();
   reporter.publishOnlinePresence();
   reporter.publishStaticDeviceInfo();
   if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -446,7 +453,8 @@ process.once("exit", () => {
 
 await localBridge.listen(taskOrchestrator);
 mqttClient.connect();
-startDeviceReporting();
+// A normal TLS handshake is not a delivery failure. Still report if MQTT stays offline.
+setTimeout(startDeviceReporting, 5000).unref();
 
 console.log(`[CLIENT] AutoJS6 device client ${clientVersion} started`);
 console.log(`[CLIENT] deviceId=configured broker=${redactBrokerUrl(brokerUrl)}`);

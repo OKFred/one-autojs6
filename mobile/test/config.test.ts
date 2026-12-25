@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -129,6 +130,7 @@ try {
   assert.deepEqual(notifications, ["example.calendar"]);
 
   const reporter = new ManagementReporter({
+    mqttClient: new EventEmitter(),
     eventsConfig: loaded.events,
     topics: { events: "test/events" },
   } as ManagementReporterOptions);
