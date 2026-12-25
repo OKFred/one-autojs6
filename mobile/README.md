@@ -78,10 +78,11 @@ v2 客户端没有远程 JavaScript/Shell 执行实现，也不订阅旧公共�
 
 - `battery`
 - `network`
-- `sms`
 - `notification`
 
-通知监听支持 `packageAllowList` 和 `packageDenyList`。电量、网络只在状态变化时产生事件；短信和通知每次产生事件。事件包含唯一 `eventId`，统一发布到 `autojs6/v2/devices/{deviceId}/events`。Observer 日志不会记录号码或正文；共享存储中的事件交换文件采用原子轮转，读取后立即删除，避免敏感正文长期残留。
+短信采集和上报暂时关闭。保留 `events.sms` 配置，旧配置中的 `enabled: true` 不会重新开启监听。通知监听在读取正文前排除可识别的默认短信应用及常见系统短信应用。
+
+通知监听支持 `packageAllowList` 和 `packageDenyList`。电量、网络只在状态变化时产生事件。事件包含唯一 `eventId`，统一发布到 `autojs6/v2/devices/{deviceId}/events`。Observer 日志不会记录号码或正文；共享存储中的事件交换文件采用原子轮转，读取后立即删除，避免敏感正文长期残留。
 
 ## 设备主动上报
 

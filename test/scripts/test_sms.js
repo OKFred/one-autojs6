@@ -9,6 +9,12 @@
  *      node --env-file=pc/.env test/scripts/test_sms.js
  */
 
+const SMS_QUERY_PAUSED = true;
+if (SMS_QUERY_PAUSED) {
+  console.error('[SMS LIST TEST] Disabled. No task was dispatched.');
+  process.exit(1);
+}
+
 const PC_IP = process.env.PC_IP;
 if (!PC_IP) {
   console.error('[ERROR] Environment variable PC_IP is required. Run with --env-file=pc/.env or export PC_IP.');

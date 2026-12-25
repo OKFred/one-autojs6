@@ -141,15 +141,7 @@ PC 服务端提供了以下 HTTP 接口：
   node --env-file=pc/.env test/scripts/test_browser.js
   ```
 
-  另外，您也可以使用 `test/scripts/test_sms.js` 脚本来快速测试获取手机上全部短信的记录（通过 Root 级 content query 命令行查询，并以表格美化输出）：
-
-  ```bash
-  # 直接运行
-  node test/scripts/test_sms.js
-
-  # 加载配置运行
-  node --env-file=pc/.env test/scripts/test_sms.js
-  ```
+  短信采集和上报已暂停，短信测试脚本会直接退出，不下发任务。
 
 - **返回响应**:
   ```json

@@ -71,6 +71,7 @@ export function buildObserverScript(
   if (eventConfig.notification.enabled) {
     blocks.push(
       readScriptFile("notification_observer.js")
+        .replace("__SMS_ENABLED__", JSON.stringify(eventConfig.sms.enabled))
         .replace(
           "__PACKAGE_ALLOW_LIST__",
           JSON.stringify(eventConfig.notification.packageAllowList),

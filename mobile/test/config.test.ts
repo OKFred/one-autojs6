@@ -2,12 +2,18 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 
 import {
   DEFAULT_CONFIG,
   loadConfig,
   resolveReportChannels,
 } from "../src/config.js";
+import {
+  ManagementReporter,
+  type ManagementReporterOptions,
+} from "../src/management-reporter.js";
+import { buildObserverScript } from "../src/scripts/index.js";
 
 assert.deepEqual(resolveReportChannels("mqtt"), {
   mqtt: true,
@@ -30,6 +36,7 @@ assert.deepEqual(resolveReportChannels("both"), {
 });
 
 assert.equal(DEFAULT_CONFIG.phoneHealthTelemetry.enabled, false);
+assert.equal(DEFAULT_CONFIG.events.sms.enabled, false);
 assert.equal(
   DEFAULT_CONFIG.security.allowedScriptIds.includes("device.screen.lock"),
   true,
@@ -75,11 +82,65 @@ try {
         },
       },
       tasks: { queueLimit: 999 },
+      events: { sms: { enabled: true } },
     }),
   );
   process.env.AUTOJS6_CONFIG_PATH = configPath;
   const loadedResult = loadConfig();
   const loaded = loadedResult.config;
+  assert.deepEqual(loadedResult.rawConfig.events, { sms: { enabled: true } });
+  assert.equal(loaded.events.sms.enabled, false);
+  const observer = buildObserverScript("events", loaded.events, "control", "id");
+  assert.doesNotMatch(observer, /SMS_RECEIVED|createFromPdu/);
+  assert.match(observer, /ACTION_BATTERY_CHANGED/);
+  assert.match(observer, /CONNECTIVITY_CHANGE/);
+
+  const notifications: string[] = [];
+  let defaultApp = "example.inbox";
+  let notify!: (notification: object) => void;
+  const script = buildObserverScript("events", {
+    ...loaded.events,
+    battery: { ...loaded.events.battery, enabled: false },
+    network: { ...loaded.events.network, enabled: false },
+  }, "control", "id");
+  vm.runInNewContext(script, {
+    android: { provider: { Telephony: { Sms: { getDefaultSmsPackage: () => defaultApp } } } },
+    context: {},
+    events: {
+      observeNotification() {},
+      onNotification: (cb: typeof notify) => { notify = cb; },
+    },
+    files: {
+      createWithDirs() {},
+      append: (_path: string, line: string) => notifications.push(JSON.parse(line).data.packageName),
+    },
+    setInterval() {},
+  });
+  let reads = 0;
+  for (const name of ["example.inbox", "example.other", "com.android.mms", "example.calendar"]) {
+    notify({
+      getPackageName: () => name,
+      getTitle: () => ++reads,
+      getText: () => ++reads,
+    });
+    defaultApp = "example.other";
+  }
+  assert.equal(reads, 2);
+  assert.deepEqual(notifications, ["example.calendar"]);
+
+  const reporter = new ManagementReporter({
+    eventsConfig: loaded.events,
+    topics: { events: "test/events" },
+  } as ManagementReporterOptions);
+  const published: string[] = [];
+  reporter.publishReport = (_kind, _topic, payload) => {
+    if ("type" in payload) published.push(payload.type);
+  };
+  for (const type of ["sms", "battery", "network", "notification"]) {
+    reporter.publishObserverEvent({ type, data: {} });
+  }
+  assert.deepEqual(published, ["battery", "network", "notification"]);
+
   const allowed = loaded.security.allowedScriptIds;
   assert.equal(allowed.includes("device.network.routing.apply"), true);
   assert.equal(allowed.includes("device.network.routing.disable"), true);

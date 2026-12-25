@@ -41,12 +41,15 @@ export interface DeviceTaskRequest {
 /** 手机端向服务端上报的统一任务结果。 */
 export type DeviceTaskResult = MobileTaskResultPayload;
 
+/** 设备观察器允许上报的事件类型。 */
+export const DEVICE_EVENT_TYPES = ["battery", "network", "sms", "notification"] as const;
+
 /** 手机端事件监听结果。 */
 export interface DeviceEventPayload {
   protocolVersion: 2;
   eventId: string;
   deviceId: string;
-  type: "battery" | "network" | "sms" | "notification";
+  type: (typeof DEVICE_EVENT_TYPES)[number];
   timestamp: number;
   data: Record<string, unknown>;
 }

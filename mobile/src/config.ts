@@ -5,7 +5,7 @@ import {
   parseScenarioBundleReference,
   type ScenarioBundleReference,
 } from "@this-time-tech/rpa-mobile-protocol";
-import { isRecord } from "./protocol.js";
+import { isRecord, type DeviceEventPayload } from "./protocol.js";
 import {
   DEFAULT_LOCAL_SCRCPY_URL,
   parseLocalScrcpyUrl,
@@ -80,11 +80,11 @@ export interface Autojs6Config {
   phoneHealthTelemetry: PhoneHealthTelemetryConfig;
   inputMethod: InputMethodConfig;
   scenarioBundles: ScenarioBundleReference[];
-  events: Record<
-    "battery" | "network" | "sms" | "notification",
-    EventObserverConfig
-  >;
+  events: Record<DeviceEventPayload["type"], EventObserverConfig>;
 }
+
+/** 暂停短信采集，保留旧配置但不允许旧配置在升级后重新启用。 */
+const SMS_OBSERVER_PAUSED = true;
 
 const DEFAULT_EVENT: EventObserverConfig = {
   enabled: false,
@@ -156,7 +156,7 @@ export const DEFAULT_CONFIG: Autojs6Config = {
   events: {
     battery: { ...DEFAULT_EVENT, enabled: true },
     network: { ...DEFAULT_EVENT, enabled: true },
-    sms: { ...DEFAULT_EVENT, enabled: true },
+    sms: { ...DEFAULT_EVENT, enabled: false },
     notification: { ...DEFAULT_EVENT, enabled: true },
   },
 };
@@ -542,7 +542,9 @@ export function loadConfig(): {
           events.network,
           DEFAULT_CONFIG.events.network,
         ),
-        sms: mergeEventConfig(events.sms, DEFAULT_CONFIG.events.sms),
+        sms: SMS_OBSERVER_PAUSED
+          ? DEFAULT_CONFIG.events.sms
+          : mergeEventConfig(events.sms, DEFAULT_CONFIG.events.sms),
         notification: mergeEventConfig(
           events.notification,
           DEFAULT_CONFIG.events.notification,

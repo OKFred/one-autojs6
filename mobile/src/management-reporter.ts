@@ -13,6 +13,7 @@ import type { PendingActivation } from "./deployment-manager.js";
 import type { DeviceDeploymentEvent } from "./deployment-protocol.js";
 import type { NetworkRoutingStatus } from "./network-routing.js";
 import {
+  DEVICE_EVENT_TYPES,
   PROTOCOL_VERSION,
   isRecord,
   type DeviceEventPayload,
@@ -214,21 +215,20 @@ export class ManagementReporter {
   /** 对本地观察脚本输出的事件防抖后发布。 */
   publishObserverEvent(value: unknown): void {
     if (!isRecord(value) || typeof value.type !== "string") return;
-    const allowedTypes = ["battery", "network", "sms", "notification"] as const;
-    if (!allowedTypes.some((type) => type === value.type)) return;
+    const type = DEVICE_EVENT_TYPES.find((candidate) => candidate === value.type);
+    if (!type || !this.opts.eventsConfig[type].enabled) return;
     const timestamp = typeof value.timestamp === "number" ? value.timestamp : Date.now();
     const data = isRecord(value.data) ? value.data : {};
-    const debounceMs =
-      this.opts.eventsConfig[value.type as keyof Autojs6Config["events"]]?.debounceMs ?? 1000;
+    const debounceMs = this.opts.eventsConfig[type].debounceMs;
     const key = JSON.stringify(data);
-    const previous = this.lastPublishedEvents.get(value.type);
+    const previous = this.lastPublishedEvents.get(type);
     if (previous && previous.key === key && Date.now() - previous.timestamp < debounceMs) return;
-    this.lastPublishedEvents.set(value.type, { key, timestamp: Date.now() });
+    this.lastPublishedEvents.set(type, { key, timestamp: Date.now() });
     this.publishReport("event", this.opts.topics.events, {
       protocolVersion: PROTOCOL_VERSION,
       eventId: crypto.randomUUID(),
       deviceId: this.opts.deviceId,
-      type: value.type as DeviceEventPayload["type"],
+      type,
       timestamp,
       data,
     });
@@ -319,7 +319,7 @@ export class ManagementReporter {
   }
 }
 
-/** 管理本地设备事件观察脚本（battery/network/sms/notification）的拉起、轮询与恢复。 */
+/** 管理本地设备事件观察脚本的拉起、轮询与恢复。 */
 export class DeviceEventObserverRunner {
   private watcher: NodeJS.Timeout | null = null;
   private restartTimer: NodeJS.Timeout | null = null;
