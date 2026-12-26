@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -20,9 +21,63 @@ import (
 
 const bridgeFrames = 60
 
+var annexBStartCode = regexp.MustCompile(`\x00\x00\x00?\x01`)
+
 type bridgeFrame struct {
 	ticks uint32
-	au    []byte
+	nals  [][]byte
+}
+
+/**
+ * Split the fixture independently of the publisher. Annex B permits either
+ * three or four bytes for the boundary, which is not carried over RTP.
+ * @param au Original synthetic access unit.
+ * @returns Ordered NAL units including headers, or nil for malformed input.
+ */
+func bridgeNALs(au []byte) [][]byte {
+	bounds := annexBStartCode.FindAllIndex(au, 129)
+	if len(bounds) == 0 || len(bounds) > 128 || bounds[0][0] != 0 {
+		return nil
+	}
+	nals := make([][]byte, len(bounds))
+	for i, boundary := range bounds {
+		end := len(au)
+		if i+1 < len(bounds) {
+			end = bounds[i+1][0]
+		}
+		nal := au[boundary[1]:end]
+		if len(nal) < 2 || nal[0]&0x80 != 0 {
+			return nil
+		}
+		nals[i] = nal
+	}
+	return nals
+}
+
+/**
+ * Check both boundary widths and preserve even escaped start-code bytes.
+ * @param t Test runner.
+ * @returns Nothing.
+ */
+func TestBridgeNALBoundaries(t *testing.T) {
+	const short = "\x00\x00\x01"
+	const long = "\x00" + short
+	const sps = "\x67\x42\x00\x00\x03\x01"
+	const idr = "\x65\x88"
+	for _, input := range []string{long + sps + short + idr, short + sps + long + idr} {
+		nals := bridgeNALs([]byte(input))
+		if len(nals) != 2 || string(nals[0]) != sps || string(nals[1]) != idr {
+			t.Fatal("NAL content or order changed")
+		}
+	}
+	for _, input := range []string{
+		"", sps, "x" + short + sps, short + long + sps, short + sps + long,
+		short + "\x67", long + "\xe5\x88", strings.Repeat(short+idr, 129),
+	} {
+		if bridgeNALs([]byte(input)) != nil {
+			t.Fatal("malformed fixture accepted")
+		}
+	}
 }
 
 /**
@@ -74,7 +129,11 @@ func bridgeFixture(t *testing.T) ([]byte, [bridgeFrames]bridgeFrame) {
 		if size == 0 || size > maxFrame || int(size) > len(remaining) || pts > nominal+1 || pts+1 < nominal {
 			t.Fatalf("invalid record %d", i)
 		}
-		frames[i] = bridgeFrame{uint32(pts * 90_000 / 1_000_000), remaining[:size]}
+		nals := bridgeNALs(remaining[:size])
+		if len(nals) == 0 {
+			t.Fatalf("invalid Annex B at frame %d", i)
+		}
+		frames[i] = bridgeFrame{uint32(pts * 90_000 / 1_000_000), nals}
 		remaining = remaining[size:]
 	}
 	if len(remaining) != 0 {
@@ -84,7 +143,7 @@ func bridgeFixture(t *testing.T) ([]byte, [bridgeFrames]bridgeFrame) {
 }
 
 /**
- * Depacketize every received H.264 access unit and compare it byte for byte.
+ * Verify the order, headers, content and number of NALs in each access unit.
  * @param t Test runner.
  * @param track The sole receive-only peer's track.
  * @param frames Expected MediaBridge output in presentation order.
@@ -100,7 +159,7 @@ func verifyBridgeRTP(t *testing.T, track *webrtc.TrackRemote, frames [bridgeFram
 	var next uint16
 	var packets int
 	for i, frame := range frames {
-		var au []byte
+		var received int
 		var decoder codecs.H264Packet
 		for {
 			p, _, err := track.ReadRTP()
@@ -117,16 +176,23 @@ func verifyBridgeRTP(t *testing.T, track *webrtc.TrackRemote, frames [bridgeFram
 			next++
 			packets++
 			part, err := decoder.Unmarshal(p.Payload)
-			if err != nil || len(au)+len(part) > len(frame.au) {
+			if err != nil || (p.Marker && len(part) == 0) {
 				t.Fatalf("invalid H.264 payload at packet %d", packets)
 			}
-			au = append(au, part...)
+			// With STAP-A disabled, each completed NAL has one Pion start code.
+			if len(part) > 0 {
+				nal, ok := bytes.CutPrefix(part, []byte{0, 0, 0, 1})
+				if !ok || received >= len(frame.nals) || !bytes.Equal(nal, frame.nals[received]) {
+					t.Fatalf("NAL mismatch at frame %d, unit %d", i, received)
+				}
+				received++
+			}
 			if p.Marker {
 				break
 			}
 		}
-		if !bytes.Equal(au, frame.au) {
-			t.Fatalf("access unit mismatch at frame %d", i)
+		if received != len(frame.nals) {
+			t.Fatalf("frame %d received %d NALs, expected %d", i, received, len(frame.nals))
 		}
 	}
 	return packets
