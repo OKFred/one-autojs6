@@ -158,3 +158,42 @@ test("no renewal shuts the session down even with an idle source", async t => {
   assert.ok(f.calls.includes("close"));
   await f.session.finish(false);
 });
+
+test("in-flight frame cancellation cannot cancel the distinct terminal snapshot", async () => {
+  const signals: AbortSignal[] = [];
+  const png = new Uint8Array(32).fill(42);
+  const f = fixture({ snapshot: async signal => {
+    assert.ok(signal);
+    assert.equal(signal.aborted, false);
+    signals.push(signal);
+    if (signals.length === 1) {
+      return new Promise(resolve => signal.addEventListener("abort", () => resolve(null), { once: true }));
+    }
+    return png;
+  } });
+  f.session.receive(lease);
+  await turn();
+  f.controller.abort();
+  assert.ok(signals[0].aborted);
+  await f.session.finish(true);
+  assert.notEqual(signals[0], signals[1]);
+  assert.equal(f.events.at(-1)?.type, "exception");
+  assert.ok(png.every(sample => sample === 0));
+});
+
+test("an unresponsive source is revoked on timeout and only a miss is uploaded", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let pending: AbortSignal | undefined;
+  const f = fixture({ snapshot: signal => {
+    pending = signal;
+    return new Promise(resolve => signal?.addEventListener("abort", () => resolve(null), { once: true }));
+  } });
+  f.session.receive({ ...lease, live: false });
+  const done = f.session.finish(true);
+  await turn();
+  assert.equal(pending?.aborted, false);
+  t.mock.timers.tick(2501);
+  await done;
+  assert.equal(pending?.aborted, true);
+  assert.equal(f.events.at(-1)?.type, "missed");
+});

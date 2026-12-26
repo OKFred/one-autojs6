@@ -68,10 +68,12 @@ function codec(jar: string, mode: "--snapshot" | "--live") {
 /**
  * @param jar Trusted codec path.
  * @param png In-memory frame from the active source only.
+ * @param signal Stop immediately on revocation or screenshot deadline.
  * @returns A bounded JPEG with no source file or metadata.
  */
-function snapshot(jar: string, png: Uint8Array): Promise<Uint8Array> {
+function snapshot(jar: string, png: Uint8Array, signal: AbortSignal): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
     if (png.byteLength < 24 || png.byteLength > 8 << 20) throw new Error("Invalid snapshot");
     const bridge = codec(jar, "--snapshot");
     const chunks: Buffer[] = [];
@@ -81,6 +83,7 @@ function snapshot(jar: string, png: Uint8Array): Promise<Uint8Array> {
       reject(new Error("Snapshot unavailable"));
     };
     const timer = setTimeout(fail, 1500);
+    signal.addEventListener("abort", fail, { once: true });
     bridge.on("error", fail);
     bridge.stdin.on("error", fail);
     bridge.stdout.on("error", fail);
@@ -89,9 +92,11 @@ function snapshot(jar: string, png: Uint8Array): Promise<Uint8Array> {
       else chunks.push(chunk);
     });
     bridge.once("close", code => {
+      signal.removeEventListener("abort", fail);
       clearTimeout(timer);
       if (code === 0 && size) resolve(Buffer.concat(chunks));
       else reject(new Error("Snapshot failed"));
+      for (const chunk of chunks) chunk.fill(0);
     });
     const header = Buffer.alloc(4);
     header.writeUInt32BE(png.byteLength);
@@ -209,7 +214,7 @@ export function openTaskMedia(host: MediaHost, request: DeviceTaskRequest, sessi
         socket?.terminate();
       },
       publish: (ticket, ready, lost) => publisher(host, endpoint, ticket, ready, lost),
-      jpeg: png => snapshot(verified(host, MEDIA_JAR), png),
+      jpeg: (png, cancel) => snapshot(verified(host, MEDIA_JAR), png, cancel),
     }, signal);
     /** @param attempt Startup only. @returns Nothing. Do not rejoin an upgraded session. */
     function connect(attempt: number): void {

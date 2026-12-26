@@ -4,7 +4,7 @@ import { isRecord } from "./protocol.js";
 export interface TaskVideoSource {
   start: (onFrame: (chunk: Uint8Array) => boolean) => Promise<void>;
   stop: () => Promise<void>;
-  snapshot: () => Promise<Uint8Array | null>;
+  snapshot: (signal?: AbortSignal) => Promise<Uint8Array | null>;
 }
 
 /** Narrow task adapter API. It never receives Gate credentials or viewer messages. */
@@ -24,7 +24,7 @@ export interface MediaPort {
   send: (message: Record<string, unknown>) => boolean;
   close: () => void;
   publish: (ticket: string, ready: () => void, lost: () => void) => TaskPublisher;
-  jpeg: (png: Uint8Array) => Promise<Uint8Array>;
+  jpeg: (png: Uint8Array, signal: AbortSignal) => Promise<Uint8Array>;
 }
 
 const LEASE_MS = 5000;
@@ -68,7 +68,8 @@ export class TaskMediaSession implements TaskMedia {
   private regularCount = 0;
   private lastPhase?: string;
   private initialGrant?: () => void;
-  private capturing = false;
+  private regularShot?: AbortController;
+  private exceptionShot?: AbortController;
   private step = "running";
   private seq = 0;
   private completion?: Promise<void>;
@@ -77,7 +78,11 @@ export class TaskMediaSession implements TaskMedia {
   /** @param port Authenticated host adapter. @param signal Active task cancellation. */
   constructor(private readonly port: MediaPort, private readonly signal: AbortSignal) {
     this.timer = setTimeout(() => this.close(), LEASE_MS);
+    signal.addEventListener("abort", this.interrupt, { once: true });
   }
+
+  /** @returns Nothing. Cancel regular capture, retaining only the terminal evidence grant. */
+  private readonly interrupt = () => this.stopWatching();
 
   /** @returns Whether the same server lease still authorizes terminal evidence. */
   private allowed(): boolean {
@@ -126,6 +131,7 @@ export class TaskMediaSession implements TaskMedia {
     return () => {
       if (this.source === source) {
         this.stopWatching();
+        this.exceptionShot?.abort();
         this.source = undefined;
       }
     };
@@ -179,6 +185,8 @@ export class TaskMediaSession implements TaskMedia {
     this.live = false;
     this.ticket = undefined;
     clearInterval(this.ticker);
+    this.regularShot?.abort();
+    this.regularShot = undefined;
     this.stopPublisher();
   }
 
@@ -203,7 +211,7 @@ export class TaskMediaSession implements TaskMedia {
     if (!this.allowed()) return 0;
     const seq = ++this.seq;
     const event = { type, seq, elapsedMs: Math.floor(performance.now() - this.started), step,
-      ...(jpeg ? { image: Buffer.from(jpeg).toString("base64") } : {}) };
+      ...(jpeg ? { image: Buffer.from(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength).toString("base64") } : {}) };
     if (this.port.send(event)) return seq;
     this.close();
     return 0;
@@ -215,18 +223,26 @@ export class TaskMediaSession implements TaskMedia {
     const step = this.step;
     const generation = this.generation;
     if (!source || !this.allowed()) return terminal ? this.emit("missed", "source-unavailable") : 0;
-    if (!terminal && (!this.watching() || this.regularCount >= 180 || this.capturing ||
+    if (!terminal && (!this.watching() || this.regularCount >= 180 || this.regularShot ||
         performance.now() - this.lastShot < SHOT_INTERVAL)) return 0;
     this.lastShot = performance.now();
-    this.capturing = true;
+    const controller = new AbortController();
+    if (terminal) this.exceptionShot = controller;
+    else this.regularShot = controller;
+    let jpeg: Uint8Array | undefined;
     try {
-      const jpeg = await bounded(async () => {
-        const png = await source.snapshot();
-        if (!png || png.length > 8 * 1024 * 1024 || !this.allowed() || this.source !== source ||
-            (!terminal && (!this.watching() || generation !== this.generation))) return;
-        return this.port.jpeg(png);
+      jpeg = await bounded(async () => {
+        controller.signal.throwIfAborted();
+        const png = await source.snapshot(controller.signal);
+        try {
+          if (!png || controller.signal.aborted || png.length > 8 * 1024 * 1024 || !this.allowed() ||
+              this.source !== source || (!terminal && (!this.watching() || generation !== this.generation))) return;
+          return await this.port.jpeg(png, controller.signal);
+        } finally {
+          png?.fill(0);
+        }
       }, 2500);
-      if (!this.allowed() || source !== this.source ||
+      if (controller.signal.aborted || !this.allowed() || source !== this.source ||
           (!terminal && (!this.watching() || generation !== this.generation))) return 0;
       if (!jpeg || jpeg.length < 16 || jpeg.length > 256 * 1024 ||
           jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg.at(-2) !== 0xff || jpeg.at(-1) !== 0xd9) {
@@ -235,7 +251,10 @@ export class TaskMediaSession implements TaskMedia {
       if (!terminal) this.regularCount++;
       return this.emit(terminal ? "exception" : "frame", step, jpeg);
     } finally {
-      this.capturing = false;
+      jpeg?.fill(0);
+      controller.abort();
+      if (this.regularShot === controller) this.regularShot = undefined;
+      if (this.exceptionShot === controller) this.exceptionShot = undefined;
     }
   }
 
@@ -265,6 +284,8 @@ export class TaskMediaSession implements TaskMedia {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.signal.removeEventListener("abort", this.interrupt);
+    this.exceptionShot?.abort();
     this.initialGrant?.();
     this.pendingAck?.done();
     clearTimeout(this.timer);
