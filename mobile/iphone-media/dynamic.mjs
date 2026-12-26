@@ -96,13 +96,20 @@ function verify(samples, first) {
   }
 }
 
-const hevc = ffmpeg([
-  '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-s', '720x1280', '-r', '15', '-i', 'pipe:0',
-  '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params',
-  'pools=2:frame-threads=2:log-level=error:keyint=60:min-keyint=60:open-gop=0:bframes=0:repeat-headers=1:aud=1',
-  '-f', 'hevc', 'pipe:1',
-], motion());
-const source = records(hevc, true);
+/** @param {Buffer} pixels Synthetic YUV input. @param {boolean} portrait Use the tall, cropped geometry.
+ * @returns {Buffer[]} HEVC records with timecodes. */
+function encode(pixels, portrait) {
+  return records(ffmpeg([
+    '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-s', '720x1280', '-r', '15', '-i', 'pipe:0',
+    ...(portrait ? ['-vf', 'scale=1290:2796:flags=neighbor'] : []),
+    '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params',
+    'pools=2:frame-threads=2:log-level=error:keyint=60:min-keyint=60:open-gop=0:bframes=0:repeat-headers=1:aud=1',
+    '-f', 'hevc', 'pipe:1',
+  ], pixels), true);
+}
+
+const pixels = motion();
+const source = encode(pixels, false);
 const avc = ffmpeg([
   '-f', 'hevc', '-i', 'pipe:0', '-vf', 'scale=480:854:flags=neighbor',
   '-c:v', 'libx264', '-profile:v', 'baseline', '-level:v', '3.1', '-tune', 'zerolatency',
@@ -113,5 +120,6 @@ const encoded = records(avc, false);
 for (const first of [0, 15, 30, 45]) verify(encoded, first);
 mkdirSync(output, { recursive: true });
 writeFileSync(new URL('source.bin', output), Buffer.concat(source));
+writeFileSync(new URL('source-portrait.bin', output), Buffer.concat(encode(pixels, true)));
 writeFileSync(new URL('encoded.bin', output), Buffer.concat(encoded));
 console.log(JSON.stringify({ frames, fps, width: 480, height: 854, independentStarts: [0, 15, 30, 45] }));

@@ -111,6 +111,13 @@ public final class LiveVideoTest {
 
     /** @returns nothing. Inspect actual HEVC and AVC records created by dynamic.mjs. */
     private static void dynamic() throws IOException {
+        AccessUnits.Reader portrait = new AccessUnits.Reader(true);
+        try (DataInputStream stream = new DataInputStream(Files.newInputStream(Path.of("dist/dynamic/source-portrait.bin")))) {
+            for (int i = 0; i < 60; i++) assert portrait.next(stream) != null;
+            LiveVideo.Format format = new LiveVideo.Format(portrait.config);
+            assert format.width == 1290 && format.height == 2796 && format.outHeight == 1040;
+            assert portrait.next(stream) == null;
+        }
         AccessUnits.Reader reader = new AccessUnits.Reader(true);
         LiveVideo.Clock clock = new LiveVideo.Clock();
         AccessUnits.Writer writer = new AccessUnits.Writer(clock);

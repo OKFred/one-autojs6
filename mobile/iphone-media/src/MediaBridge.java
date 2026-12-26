@@ -69,9 +69,10 @@ public final class MediaBridge {
      * @param width expected width
      * @param height expected height
      * @param probe optional list of available candidates
+     * @param portraitStream allow the live HEVC stream to check a landscape-only size declaration
      * @returns first matching hardware component; no implicit software fallback.
      */
-    private static String choose(boolean encode, int width, int height, JSONArray probe) throws Exception {
+    private static String choose(boolean encode, int width, int height, JSONArray probe, boolean portraitStream) throws Exception {
         String mime = encode ? AVC : HEVC;
         String selected = null;
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
@@ -82,6 +83,11 @@ public final class MediaBridge {
                 boolean flexible = false;
                 for (int color : caps.colorFormats) flexible |= color == FLEXIBLE;
                 boolean supported = caps.getVideoCapabilities().areSizeAndRateSupported(width, height, Pattern.FPS);
+                // Some devices only declare a landscape maximum. Configure the original size
+                // and validate every output crop even when the equivalent rate fits sideways.
+                if (portraitStream && !encode && height > width && !supported) {
+                    supported = caps.getVideoCapabilities().areSizeAndRateSupported(height, width, Pattern.FPS);
+                }
                 if (probe != null) {
                     probe.put(new JSONObject().put("name", info.getName())
                             .put("hardware", info.isHardwareAccelerated())
@@ -100,8 +106,8 @@ public final class MediaBridge {
     private static JSONObject probe() throws Exception {
         JSONArray decode = new JSONArray();
         JSONArray encode = new JSONArray();
-        String dec = choose(false, 720, 1280, decode);
-        String enc = choose(true, Pattern.OUT_WIDTH, Pattern.scaledHeight(720, 1280), encode);
+        String dec = choose(false, 720, 1280, decode, false);
+        String enc = choose(true, Pattern.OUT_WIDTH, Pattern.scaledHeight(720, 1280), encode, false);
         return new JSONObject().put("available", dec != null && enc != null)
                 .put("hevcDecoders", decode).put("avcEncoders", encode);
     }
@@ -163,7 +169,7 @@ public final class MediaBridge {
         int w = Calculator.OUT_WIDTH;
         writer = new AccessUnits.Writer(pts);
         encodedEnd = false;
-        encoder = MediaCodec.createByCodecName(choose(true, w, outHeight, null));
+        encoder = MediaCodec.createByCodecName(choose(true, w, outHeight, null, false));
         try {
             MediaFormat target = MediaFormat.createVideoFormat(AVC, w, outHeight);
             target.setInteger(MediaFormat.KEY_COLOR_FORMAT, FLEXIBLE);
@@ -215,7 +221,7 @@ public final class MediaBridge {
 
     /** @param config HEVC parameter sets @param live true for the variable-rate stream @returns nothing. */
     private void prepare(byte[] config, boolean live) throws Exception {
-        decoder = MediaCodec.createByCodecName(choose(false, width, height, null));
+        decoder = MediaCodec.createByCodecName(choose(false, width, height, null, live));
         MediaFormat source = MediaFormat.createVideoFormat(HEVC, width, height);
         source.setByteBuffer("csd-0", ByteBuffer.wrap(config));
         source.setInteger(MediaFormat.KEY_COLOR_FORMAT, FLEXIBLE);
@@ -224,7 +230,7 @@ public final class MediaBridge {
         decoder.configure(source, null, null, 0);
         decoder.start();
 
-        encoder = MediaCodec.createByCodecName(choose(true, Pattern.OUT_WIDTH, outHeight, null));
+        encoder = MediaCodec.createByCodecName(choose(true, Pattern.OUT_WIDTH, outHeight, null, false));
         MediaFormat target = MediaFormat.createVideoFormat(AVC, Pattern.OUT_WIDTH, outHeight);
         target.setInteger(MediaFormat.KEY_COLOR_FORMAT, FLEXIBLE);
         target.setInteger(MediaFormat.KEY_BIT_RATE, 1_200_000);
