@@ -49,6 +49,7 @@ try {
     'src/Calculator.java',
     'src/Pattern.java',
     'src/AccessUnits.java',
+    'src/LiveVideo.java',
   ]);
   const classes = join(tmp, 'com', 'okfred', 'iphone');
   const files = readdirSync(classes)
@@ -64,8 +65,11 @@ try {
     '-d',
     tmp,
     'test/BridgeTest.java',
+    'test/LiveVideoTest.java',
   ]);
   run('java', ['-ea', '-cp', tmp, 'com.okfred.iphone.BridgeTest']);
+  run('java', ['-ea', '-cp', tmp, 'com.okfred.iphone.LiveVideoTest',
+    ...(process.argv[2] === '--dynamic' ? ['--dynamic'] : [])]);
   run('java', [
     '-cp',
     join(buildTools, tools, 'lib', 'd8.jar'),

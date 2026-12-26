@@ -33,6 +33,17 @@ final class AccessUnits {
         long pts;
         byte[] config;
         private int bytes;
+        private final boolean live;
+
+        /** @returns the strict synthetic fixture reader. */
+        Reader() {
+            this(false);
+        }
+
+        /** @param live true only for a separate, task-owned stream with a variable clock. */
+        Reader(boolean live) {
+            this.live = live;
+        }
 
         /** @param input binary records @returns a decoder access unit or null on clean EOF. */
         byte[] next(DataInputStream input) throws IOException {
@@ -40,11 +51,18 @@ final class AccessUnits {
             if (high == -1) return null;
             int size = high << 24 | input.readUnsignedByte() << 16
                     | input.readUnsignedByte() << 8 | input.readUnsignedByte();
-            if (size < 6 || size > MAX_PACKET || (bytes += size) > MAX_STREAM) {
+            if (size < 6 || size > (live ? LiveVideo.MAX_PACKET : MAX_PACKET)
+                    || (bytes += size) > (live ? LiveVideo.MAX_BYTES : MAX_STREAM)) {
                 throw new IOException("length");
             }
-            pts = input.readLong();
-            Pattern.checkTime(frames, pts);
+            long stamp = input.readLong();
+            if (live) {
+                if ((frames == 0 ? stamp != 0 : stamp <= pts) || stamp >= LiveVideo.MAX_US
+                        || frames >= 90 * 120) throw new IOException("timestamp");
+            } else {
+                Pattern.checkTime(frames, stamp);
+            }
+            pts = stamp;
             byte[] data = new byte[size];
             input.readFully(data);
             if (prefix(data, 0) != 0) throw new IOException("annexb");
@@ -59,6 +77,8 @@ final class AccessUnits {
                 if (end - at < 3 || ++units > 128 || (data[at] & 0x80) != 0) {
                     throw new IOException("nal");
                 }
+                if (live && ((data[at] & 1) != 0 || (data[at + 1] & 0xf8) != 0
+                        || (data[at + 1] & 7) == 0)) throw new IOException("hevc-layer");
                 int type = (data[at] >> 1) & 63;
                 if (type >= 32 && type <= 34) {
                     if (picture || type != nextParam++) throw new IOException("hevc-config");
@@ -92,6 +112,13 @@ final class AccessUnits {
         private byte[] sps;
         private byte[] pps;
         private int key = -1;
+        private LiveVideo.Clock live;
+
+        /** @param clock live encoder input timestamps, consumed only by output pictures. */
+        Writer(LiveVideo.Clock clock) {
+            singlePts = -1;
+            live = clock;
+        }
 
         /** @returns a writer using the original fixed synthetic frame clock. */
         Writer() {
@@ -134,17 +161,20 @@ final class AccessUnits {
                 offset = end;
             }
             if (video.size() == 0) return;
-            if (singlePts < 0) {
+            if (live != null) {
+                live.received(pts);
+            } else if (singlePts < 0) {
                 Pattern.checkTime(frames, pts);
             } else {
                 if (frames != 0 || !sync || pts != 0) throw new IOException("avc-independent");
                 pts = singlePts;
             }
-            if (sps == null || pps == null || (!sync && (key == -1 || frames - key > Pattern.FPS + 1))) {
+            int maxInterval = live == null ? Pattern.FPS + 1 : Pattern.FPS * 2;
+            if (sps == null || pps == null || (!sync && (key == -1 || frames - key > maxInterval))) {
                 throw new IOException("avc-sync");
             }
             int size = video.size() + (sync ? 8 + sps.length + pps.length : 0);
-            if (size > (singlePts < 0 ? MAX_PACKET : 1 << 20)) throw new IOException("avc-size");
+            if (size > (singlePts < 0 && live == null ? MAX_PACKET : 1 << 20)) throw new IOException("avc-size");
             output.writeInt(size);
             output.writeLong(pts);
             if (sync) {

@@ -34,9 +34,10 @@ public final class MediaBridge {
     private static final int FLEXIBLE = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible;
     private static final int EOS = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
     private static volatile long lastProgress;
+    private static volatile long writingSince;
     private final AccessUnits.Reader reader = new AccessUnits.Reader();
     private AccessUnits.Writer writer = new AccessUnits.Writer();
-    private final DataInputStream input = new DataInputStream(
+    private static final DataInputStream input = new DataInputStream(
             new BufferedInputStream(new FileInputStream(FileDescriptor.in)));
     private final DataOutputStream output = new DataOutputStream(
             new BufferedOutputStream(new FileOutputStream(FileDescriptor.out)));
@@ -204,31 +205,162 @@ public final class MediaBridge {
         }
     }
 
+    /** @param format inspected HEVC portrait dimensions and visible output height. */
+    private MediaBridge(LiveVideo.Format format) {
+        width = format.width;
+        height = format.height;
+        outHeight = format.outHeight;
+    }
+
+    /** @param config HEVC parameter sets @param live true for the variable-rate stream @returns nothing. */
+    private void prepare(byte[] config, boolean live) throws Exception {
+        decoder = MediaCodec.createByCodecName(choose(false, width, height, null));
+        MediaFormat source = MediaFormat.createVideoFormat(HEVC, width, height);
+        source.setByteBuffer("csd-0", ByteBuffer.wrap(config));
+        source.setInteger(MediaFormat.KEY_COLOR_FORMAT, FLEXIBLE);
+        source.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, live ? LiveVideo.MAX_PACKET : AccessUnits.MAX_PACKET);
+        if (live && android.os.Build.VERSION.SDK_INT >= 30) source.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+        decoder.configure(source, null, null, 0);
+        decoder.start();
+
+        encoder = MediaCodec.createByCodecName(choose(true, Pattern.OUT_WIDTH, outHeight, null));
+        MediaFormat target = MediaFormat.createVideoFormat(AVC, Pattern.OUT_WIDTH, outHeight);
+        target.setInteger(MediaFormat.KEY_COLOR_FORMAT, FLEXIBLE);
+        target.setInteger(MediaFormat.KEY_BIT_RATE, 1_200_000);
+        target.setInteger(MediaFormat.KEY_FRAME_RATE, Pattern.FPS);
+        target.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        target.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        target.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+        target.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+        encoder.configure(target, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        encoder.start();
+        lastProgress = System.nanoTime();
+    }
+
+    /**
+     * @param plane decoded or encoder plane @param crop visible crop @param scale plane subsampling
+     * @returns plane view restricted to the crop origin.
+     */
+    private static ByteBuffer view(Image.Plane plane, Rect crop, int scale) throws IOException {
+        ByteBuffer data = plane.getBuffer().duplicate();
+        if (crop.top < 0 || crop.left < 0 || ((crop.top | crop.left) & 1) != 0) throw new IOException("crop");
+        data.position(data.position() + crop.top / scale * plane.getRowStride()
+                + crop.left / scale * plane.getPixelStride());
+        return data;
+    }
+
+    /** @param decoded authorized source @param target encoder image @returns nothing. */
+    private void resize(Image decoded, Image target) throws IOException {
+        if (decoded == null || target == null || decoded.getFormat() != ImageFormat.YUV_420_888
+                || target.getFormat() != ImageFormat.YUV_420_888) throw new IOException("image");
+        Rect src = decoded.getCropRect(), dst = target.getCropRect();
+        Image.Plane[] source = decoded.getPlanes(), dest = target.getPlanes();
+        if (src.width() != width || src.height() != height || dst.width() != LiveVideo.OUTPUT_WIDTH
+                || dst.height() != outHeight || source.length != 3 || dest.length != 3) throw new IOException("crop");
+        for (int i = 0; i < 3; i++) {
+            Image.Plane a = source[i], b = dest[i];
+            int d = i == 0 ? 1 : 2;
+            LiveVideo.scale(view(a, src, d), a.getRowStride(), a.getPixelStride(), width / d, height / d,
+                    view(b, dst, d), b.getRowStride(), b.getPixelStride(), dst.width() / d, outHeight / d);
+        }
+    }
+
+    /**
+     * Keep the newest decoded picture while rate-limiting AVC. Never skip HEVC dependencies,
+     * and flush even the final still image after an idle interval.
+     * @param pipe bounded producer started after the first verified IDR
+     * @returns nothing. The host kills this single-use process on revocation or transport close.
+     */
+    private void live(LiveVideo.Source pipe) throws Exception {
+        LiveVideo.Clock decoding = new LiveVideo.Clock(), encoding = new LiveVideo.Clock();
+        writer = new AccessUnits.Writer(encoding);
+        try {
+            prepare(pipe.reader.config, true);
+            pipe.start();
+            LiveVideo.Frame frame = null;
+            boolean inputEnd = false, decodedEnd = false, sentEnd = false;
+            MediaCodec.BufferInfo meta = new MediaCodec.BufferInfo();
+            long lastPts = -1, pts = 0, nextSync = 1_000_000, heldSince = 0;
+            int held = -1;
+            while (!encodedEnd) {
+                pipe.check();
+                drain(sentEnd ? 5_000 : 0);
+                if (sentEnd) continue;
+                int out = decodedEnd ? -1 : decoder.dequeueOutputBuffer(meta, 2_000);
+                if (out >= 0) {
+                    if (meta.size > 0) {
+                        decoding.received(meta.presentationTimeUs);
+                        if (held >= 0) decoder.releaseOutputBuffer(held, false);
+                        held = out;
+                        pts = meta.presentationTimeUs;
+                        heldSince = System.nanoTime();
+                    } else {
+                        decoder.releaseOutputBuffer(out, false);
+                    }
+                    if ((meta.flags & EOS) != 0) {
+                        if (!inputEnd) throw new IOException("early-eos");
+                        decoding.finish();
+                        decodedEnd = true;
+                    }
+                }
+                boolean ready = held >= 0 && (lastPts < 0 || pts - lastPts >= 66_000
+                        || System.nanoTime() - heldSince >= 67_000_000L);
+                if (ready || decodedEnd) {
+                    int index = encoder.dequeueInputBuffer(1_000);
+                    if (index >= 0) {
+                        if (held >= 0) {
+                            if (pts >= nextSync) {
+                                Bundle request = new Bundle();
+                                request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                                encoder.setParameters(request);
+                                nextSync = pts + 1_000_000;
+                            }
+                            resize(decoder.getOutputImage(held), encoder.getInputImage(index));
+                            decoder.releaseOutputBuffer(held, false);
+                            held = -1;
+                            encoding.sent(pts);
+                            encoder.queueInputBuffer(index, 0, LiveVideo.OUTPUT_WIDTH * outHeight * 3 / 2, pts, 0);
+                            lastPts = pts;
+                        } else {
+                            encoder.queueInputBuffer(index, 0, 0, lastPts + 1, EOS);
+                            sentEnd = true;
+                        }
+                    }
+                }
+                if (inputEnd) continue;
+                if (frame == null) frame = pipe.poll();
+                if (frame == null) continue;
+                int index = decoder.dequeueInputBuffer(1_000);
+                if (index < 0) continue;
+                if (frame.data == null) {
+                    decoder.queueInputBuffer(index, 0, 0, frame.pts + 1, EOS);
+                    inputEnd = true;
+                } else {
+                    ByteBuffer buffer = decoder.getInputBuffer(index);
+                    if (buffer == null || frame.data.length > buffer.remaining()) throw new IOException("buffer");
+                    decoding.sent(frame.pts);
+                    buffer.put(frame.data);
+                    decoder.queueInputBuffer(index, 0, frame.data.length, frame.pts, 0);
+                }
+                frame = null;
+            }
+            encoding.finish();
+            if (!sentEnd || writer.frames == 0) throw new IOException("encode-count");
+        } finally {
+            try {
+                if (decoder != null) decoder.release();
+            } finally {
+                if (encoder != null) encoder.release();
+            }
+        }
+    }
+
     /** @returns nothing. First packet carries HEVC decoder parameter sets. */
     private void run() throws Exception {
         byte[] pending = reader.next(input);
         if (pending == null) throw new IOException("empty");
         try {
-            decoder = MediaCodec.createByCodecName(choose(false, width, height, null));
-            MediaFormat source = MediaFormat.createVideoFormat(HEVC, width, height);
-            source.setByteBuffer("csd-0", ByteBuffer.wrap(reader.config));
-            source.setInteger(MediaFormat.KEY_COLOR_FORMAT, FLEXIBLE);
-            source.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, AccessUnits.MAX_PACKET);
-            decoder.configure(source, null, null, 0);
-            decoder.start();
-
-            encoder = MediaCodec.createByCodecName(choose(true, Pattern.OUT_WIDTH, outHeight, null));
-            MediaFormat target = MediaFormat.createVideoFormat(AVC, Pattern.OUT_WIDTH, outHeight);
-            target.setInteger(MediaFormat.KEY_COLOR_FORMAT, FLEXIBLE);
-            target.setInteger(MediaFormat.KEY_BIT_RATE, 1_200_000);
-            target.setInteger(MediaFormat.KEY_FRAME_RATE, Pattern.FPS);
-            target.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-            target.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
-            target.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-            target.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
-            encoder.configure(target, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            encoder.start();
-            lastProgress = System.nanoTime();
+            prepare(reader.config, false);
 
             boolean inputEnd = false;
             boolean decodedEnd = false;
@@ -329,7 +461,9 @@ public final class MediaBridge {
         if (buffer == null || buffer.remaining() > AccessUnits.MAX_PACKET) throw new IOException("output");
         byte[] bytes = new byte[buffer.remaining()];
         buffer.get(bytes);
+        writingSince = System.nanoTime();
         writer.accept(output, bytes, pts);
+        writingSince = 0;
     }
 
     /** @param waitUs bounded wait for one encoder output @returns nothing. */
@@ -358,14 +492,16 @@ public final class MediaBridge {
         }
     }
 
-    /** @param calculator true only for the bounded screenshot mode @returns nothing, also bounds blocked pipes. */
-    private static void timeout(boolean calculator) {
+    /** @param calculator bounded screenshot mode @param live static input allowed @returns nothing. */
+    private static void timeout(boolean calculator, boolean live) {
+        long lifetime = live ? LiveVideo.MAX_US * 1000 : (calculator ? Calculator.MAX_TIME_US * 1000 : 35_000_000_000L);
         final long start = lastProgress = System.nanoTime();
         Thread watchdog = new Thread(() -> {
             while (true) {
                 long now = System.nanoTime();
-                if (now - start > (calculator ? Calculator.MAX_TIME_US * 1000 : 35_000_000_000L)
-                        || now - lastProgress > (calculator ? 14_000_000_000L : 7_000_000_000L)) {
+                long writing = writingSince;
+                if (now - start > lifetime || (live && writing != 0 && now - writing > 1_000_000_000L) || (!live
+                        && now - lastProgress > (calculator ? 14_000_000_000L : 7_000_000_000L))) {
                     System.exit(124);
                 }
                 android.os.SystemClock.sleep(100);
@@ -375,13 +511,17 @@ public final class MediaBridge {
         watchdog.start();
     }
 
-    /** @param args --probe, --calculator or --transcode WIDTH HEIGHT @returns nothing, exits nonzero on failure. */
+    /** @param args --probe, --calculator, --live or --transcode WIDTH HEIGHT @returns nothing, exits nonzero on failure. */
     public static void main(String[] args) {
         boolean calculator = args.length == 1 && "--calculator".equals(args[0]);
-        timeout(calculator);
+        boolean live = args.length == 1 && "--live".equals(args[0]);
+        timeout(calculator, live);
         try {
             if (args.length == 1 && "--probe".equals(args[0])) {
                 new FileOutputStream(FileDescriptor.out).write((probe() + "\n").getBytes(StandardCharsets.UTF_8));
+            } else if (live) {
+                LiveVideo.Source pipe = new LiveVideo.Source(input);
+                new MediaBridge(new LiveVideo.Format(pipe.reader.config)).live(pipe);
             } else if (calculator) {
                 new MediaBridge().calculator();
             } else if (args.length == 3 && "--transcode".equals(args[0])) {
