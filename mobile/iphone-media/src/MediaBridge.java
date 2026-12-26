@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.ColorSpace;
 import android.graphics.Rect;
+import android.graphics.YuvImage;
 import android.media.Image;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -16,7 +17,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -41,7 +41,7 @@ public final class MediaBridge {
     private static final DataInputStream input = new DataInputStream(
             new BufferedInputStream(new FileInputStream(FileDescriptor.in)));
     private final DataOutputStream output = new DataOutputStream(
-            new BufferedOutputStream(new FileOutputStream(FileDescriptor.out)));
+            new LiveVideo.PipeBuffer(new FileOutputStream(FileDescriptor.out)));
     private final int width;
     private final int height;
     private final int outHeight;
@@ -256,8 +256,11 @@ public final class MediaBridge {
         return data;
     }
 
-    /** @param decoded authorized source @param target encoder image @returns nothing. */
-    private void resize(Image decoded, Image target) throws IOException {
+    /**
+     * @param decoded authorized source @param target encoder image @param pts relative microseconds
+     * @param stills optional session-owned still sink @returns nothing.
+     */
+    private void resize(Image decoded, Image target, long pts, LiveVideo.Stills stills) throws IOException {
         if (decoded == null || target == null || decoded.getFormat() != ImageFormat.YUV_420_888
                 || target.getFormat() != ImageFormat.YUV_420_888) throw new IOException("image");
         Rect src = decoded.getCropRect(), dst = target.getCropRect();
@@ -270,17 +273,29 @@ public final class MediaBridge {
             LiveVideo.scale(view(a, src, d), a.getRowStride(), a.getPixelStride(), width / d, height / d,
                     view(b, dst, d), b.getRowStride(), b.getPixelStride(), dst.width() / d, outHeight / d);
         }
+        if (stills != null) {
+            stills.capture(pts, System.nanoTime(), outHeight, pixels -> {
+                for (int i = 0; i < 3; i++) {
+                    Image.Plane plane = dest[i];
+                    LiveVideo.pack(view(plane, dst, i == 0 ? 1 : 2), plane.getRowStride(),
+                            plane.getPixelStride(), i, outHeight, pixels);
+                }
+            }, (pixels, quality, sink) ->
+                    new YuvImage(pixels, ImageFormat.NV21, LiveVideo.OUTPUT_WIDTH, outHeight, null)
+                            .compressToJpeg(new Rect(0, 0, LiveVideo.OUTPUT_WIDTH, outHeight), quality, sink));
+        }
     }
 
     /**
      * Keep the newest decoded picture while rate-limiting AVC. Never skip HEVC dependencies,
      * and flush even the final still image after an idle interval.
      * @param pipe bounded producer started after the first verified IDR
+     * @param stills optional JPEG output, valid only for the explicit live-stills mode
      * @returns nothing. The host kills this single-use process on revocation or transport close.
      */
-    private void live(LiveVideo.Source pipe) throws Exception {
+    private void live(LiveVideo.Source pipe, LiveVideo.Stills stills) throws Exception {
         LiveVideo.Clock decoding = new LiveVideo.Clock(), encoding = new LiveVideo.Clock();
-        writer = new AccessUnits.Writer(encoding);
+        writer = new AccessUnits.Writer(encoding, stills);
         try {
             prepare(pipe.reader.config, true);
             pipe.start();
@@ -322,7 +337,7 @@ public final class MediaBridge {
                                 encoder.setParameters(request);
                                 nextSync = pts + 1_000_000;
                             }
-                            resize(decoder.getOutputImage(held), encoder.getInputImage(index));
+                            resize(decoder.getOutputImage(held), encoder.getInputImage(index), pts, stills);
                             decoder.releaseOutputBuffer(held, false);
                             held = -1;
                             encoding.sent(pts);
@@ -354,6 +369,7 @@ public final class MediaBridge {
             encoding.finish();
             if (!sentEnd || writer.frames == 0) throw new IOException("encode-count");
         } finally {
+            if (stills != null) stills.clear();
             try {
                 if (decoder != null) decoder.release();
             } finally {
@@ -553,10 +569,11 @@ public final class MediaBridge {
         }
     }
 
-    /** @param args --probe, --calculator, --live, --snapshot or --transcode WIDTH HEIGHT @returns nothing, exits nonzero on failure. */
+    /** @param args --probe, --calculator, --live, --live-stills, --snapshot or --transcode WIDTH HEIGHT @returns nothing, exits nonzero on failure. */
     public static void main(String[] args) {
         boolean calculator = args.length == 1 && "--calculator".equals(args[0]);
-        boolean live = args.length == 1 && "--live".equals(args[0]);
+        boolean stills = LiveVideo.withStills(args);
+        boolean live = stills || (args.length == 1 && "--live".equals(args[0]));
         timeout(calculator, live);
         try {
             if (args.length == 1 && "--probe".equals(args[0])) {
@@ -565,7 +582,7 @@ public final class MediaBridge {
                 snapshot();
             } else if (live) {
                 LiveVideo.Source pipe = new LiveVideo.Source(input);
-                new MediaBridge(new LiveVideo.Format(pipe.reader.config)).live(pipe);
+                new MediaBridge(new LiveVideo.Format(pipe.reader.config)).live(pipe, stills ? new LiveVideo.Stills() : null);
             } else if (calculator) {
                 new MediaBridge().calculator();
             } else if (args.length == 3 && "--transcode".equals(args[0])) {

@@ -6,6 +6,7 @@ import WebSocket from "ws";
 import type { GateVisitor } from "./gate-visitor.js";
 import { isRecord, type DeviceTaskRequest } from "./protocol.js";
 import { verifyRtcSidecarExecutable } from "./rtc-sidecar-client.js";
+import { pumpTaskVideo, type LiveFrame } from "./task-media-demux.js";
 import { TaskMediaSession, type TaskPublisher } from "./task-media.js";
 
 export const MEDIA_JAR = "bin/task-media.jar";
@@ -81,7 +82,7 @@ export function codecEnvironment(jar: string, system: NodeJS.ProcessEnv): NodeJS
  * @param mode Fixed internal operation.
  * @returns One private, non-networked codec.
  */
-function codec(jar: string, mode: "--snapshot" | "--live") {
+function codec(jar: string, mode: "--snapshot" | "--live-stills") {
   return spawn("/system/bin/app_process", ["/system/bin", "com.okfred.iphone.MediaBridge", mode], {
     stdio: ["pipe", "pipe", "ignore"], env: codecEnvironment(jar, process.env),
   });
@@ -100,7 +101,12 @@ function snapshot(jar: string, png: Uint8Array, signal: AbortSignal): Promise<Ui
     const bridge = codec(jar, "--snapshot");
     const chunks: Buffer[] = [];
     let size = 0;
+    let failed = false;
     const fail = () => {
+      if (failed) return;
+      failed = true;
+      for (const chunk of chunks) chunk.fill(0);
+      chunks.length = 0;
       bridge.kill("SIGKILL");
       reject(new Error("Snapshot unavailable"));
     };
@@ -110,13 +116,15 @@ function snapshot(jar: string, png: Uint8Array, signal: AbortSignal): Promise<Ui
     bridge.stdin.on("error", fail);
     bridge.stdout.on("error", fail);
     bridge.stdout.on("data", (chunk: Buffer) => {
-      if ((size += chunk.length) > 256 * 1024) fail();
-      else chunks.push(chunk);
+      if (failed || (size += chunk.length) > 256 * 1024) {
+        chunk.fill(0);
+        fail();
+      } else chunks.push(chunk);
     });
     bridge.once("close", code => {
       signal.removeEventListener("abort", fail);
       clearTimeout(timer);
-      if (code === 0 && size) resolve(Buffer.concat(chunks));
+      if (!failed && code === 0 && size) resolve(Buffer.concat(chunks));
       else reject(new Error("Snapshot failed"));
       for (const chunk of chunks) chunk.fill(0);
     });
@@ -133,10 +141,11 @@ function snapshot(jar: string, png: Uint8Array, signal: AbortSignal): Promise<Ui
  * @param ticket One-use publisher ticket.
  * @param ready Callback after encrypted transport setup.
  * @param lost Notify session that video failed; leave the control channel independent.
+ * @param onFrame Current task's authorization and evidence callback.
  * @returns A sink for the current task's Annex B HEVC records.
  */
 function publisher(host: MediaHost, endpoint: NonNullable<ReturnType<typeof mediaEndpoints>>,
-  ticket: string, ready: () => void, lost: () => void): TaskPublisher {
+  ticket: string, ready: () => boolean, lost: () => void, onFrame: LiveFrame): TaskPublisher {
   const binary = verified(host, MEDIA_PUBLISHER);
   const jar = verified(host, MEDIA_JAR);
   const ws = new WebSocket(endpoint.publish, ["ticket." + ticket], {
@@ -155,13 +164,17 @@ function publisher(host: MediaHost, endpoint: NonNullable<ReturnType<typeof medi
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    bridge?.stdout.destroy();
+    bridge?.stdin.destroy();
+    video.destroy();
     bridge?.kill("SIGKILL");
     rtc.kill("SIGKILL");
     ws.terminate();
     lost();
   };
   for (const io of [rtc, video, events, policy, ws]) io.on("error", stop);
-  rtc.on("close", stop);
+  rtc.once("exit", stop);
+  rtc.once("close", stop);
   ws.on("close", stop);
   policy.write(JSON.stringify({ host: endpoint.relay, lan: host.lan ?? "" }) + "\n");
   ws.on("message", (data, binary) => {
@@ -185,11 +198,14 @@ function publisher(host: MediaHost, endpoint: NonNullable<ReturnType<typeof medi
         buffer = buffer.slice(n + 1);
         if (!isRecord(signal)) return stop();
         if (signal.type === "connected" && !bridge) {
-          bridge = codec(jar, "--live");
+          if (!ready()) return stop();
+          bridge = codec(jar, "--live-stills");
           for (const io of [bridge, bridge.stdin, bridge.stdout]) io.on("error", stop);
-          bridge.on("close", stop);
-          bridge.stdout.pipe(video);
-          ready();
+          bridge.once("exit", stop);
+          bridge.once("close", stop);
+          void pumpTaskVideo(bridge.stdout, video, (pts, jpeg) =>
+            !stopped && ws.readyState === WebSocket.OPEN && onFrame(pts, jpeg),
+          ).then(stop, stop);
         } else if (signal.type === "answer" && typeof signal.sdp === "string") {
           ws.send(JSON.stringify({ type: "answer", sdp: signal.sdp }));
         } else return stop();
@@ -202,8 +218,14 @@ function publisher(host: MediaHost, endpoint: NonNullable<ReturnType<typeof medi
     write: chunk => {
       if (!bridge || stopped || !bridge.stdin.writable ||
           bridge.stdin.writableLength + chunk.length > (4 << 20) + 12) return false;
-      bridge.stdin.write(Buffer.from(chunk));
-      return true;
+      const input = Buffer.from(chunk);
+      try {
+        bridge.stdin.write(input, () => input.fill(0));
+        return true;
+      } catch {
+        input.fill(0);
+        return false;
+      }
     },
   };
 }
@@ -235,7 +257,7 @@ export function openTaskMedia(host: MediaHost, request: DeviceTaskRequest, sessi
         clearTimeout(retry);
         socket?.terminate();
       },
-      publish: (ticket, ready, lost) => publisher(host, endpoint, ticket, ready, lost),
+      publish: (ticket, ready, lost, onFrame) => publisher(host, endpoint, ticket, ready, lost, onFrame),
       jpeg: (png, cancel) => snapshot(verified(host, MEDIA_JAR), png, cancel),
     }, signal);
     /** @param attempt Startup only. @returns Nothing. Do not rejoin an upgraded session. */

@@ -113,11 +113,18 @@ final class AccessUnits {
         private byte[] pps;
         private int key = -1;
         private LiveVideo.Clock live;
+        private LiveVideo.Stills stills;
 
         /** @param clock live encoder input timestamps, consumed only by output pictures. */
         Writer(LiveVideo.Clock clock) {
+            this(clock, null);
+        }
+
+        /** @param clock live encoder timestamps @param stills optional paired JPEG records. */
+        Writer(LiveVideo.Clock clock, LiveVideo.Stills stills) {
             singlePts = -1;
             live = clock;
+            this.stills = stills;
         }
 
         /** @returns a writer using the original fixed synthetic frame clock. */
@@ -187,6 +194,7 @@ final class AccessUnits {
             video.writeTo(output);
             output.flush();
             frames++;
+            if (stills != null) stills.afterFrame(output, pts);
         }
     }
 }

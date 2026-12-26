@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
 import { TaskMediaSession, type TaskVideoSource } from "../src/task-media.js";
+import type { LiveFrame } from "../src/task-media-demux.js";
+import "./task-media-demux.test.js";
 import { codecEnvironment, mediaEndpoints } from "../src/task-media-host.js";
 import { parseDeviceTaskRequest } from "../src/protocol.js";
 
@@ -30,7 +32,9 @@ function fixture(override: Partial<TaskVideoSource> = {}) {
   const events: Record<string, unknown>[] = [];
   const calls: string[] = [];
   const controller = new AbortController();
-  let ready: (() => void) | undefined;
+  let ready: (() => boolean) | undefined;
+  let lost: (() => void) | undefined;
+  let liveFrame: LiveFrame | undefined;
   let frame: ((value: Uint8Array) => boolean) | undefined;
   let pressure = false;
   const session = new TaskMediaSession({
@@ -40,8 +44,10 @@ function fixture(override: Partial<TaskVideoSource> = {}) {
       return true;
     },
     close: () => { calls.push("close"); },
-    publish: (_ticket, connected) => {
+    publish: (_ticket, connected, disconnected, onFrame) => {
       ready = connected;
+      lost = disconnected;
+      liveFrame = onFrame;
       calls.push("publish");
       return {
         write: () => { calls.push("write"); return !pressure; },
@@ -58,6 +64,7 @@ function fixture(override: Partial<TaskVideoSource> = {}) {
   });
   return {
     calls, events, controller, session, detach, connect: () => ready?.(),
+    disconnected: () => lost?.(), liveFrame: () => liveFrame!,
     write: () => frame?.(new Uint8Array(32)),
     congest: () => { pressure = true; },
   };
@@ -78,6 +85,151 @@ test("strict HTTPS scope without callback or query overrides", () => {
   }
   assert.equal(mediaEndpoints({ ...host, reportUrl: base + "/extra" }, request), undefined);
   assert.equal(mediaEndpoints(host, { ...request, scenario: undefined }), undefined);
+});
+
+/** @returns A fresh, distinguishable synthetic JPEG envelope for one borrowed still. */
+function still(): Uint8Array {
+  return new Uint8Array([255, 216, ...Array(12).fill(7), 255, 217]);
+}
+
+test("the first actual AVC cancels a competing shot and keeps exception capture independent", async () => {
+  let attempts = 0;
+  let release!: (data: Uint8Array) => void;
+  let regular: AbortSignal | undefined;
+  const f = fixture({ snapshot: async signal => {
+    if (attempts++ === 0) {
+      regular = signal;
+      return new Promise(resolve => { release = resolve; });
+    }
+    assert.notEqual(signal, regular);
+    return new Uint8Array(32);
+  } });
+  f.session.receive(lease);
+  f.session.receive(start);
+  const live = f.liveFrame();
+  assert.equal(live(0), false);
+  await turn();
+  assert.equal(f.connect(), true);
+  assert.equal(regular?.aborted, false);
+  assert.equal(live(0), true);
+  assert.equal(regular?.aborted, true);
+  f.session.checkpoint("phase_2");
+  assert.equal(live(0, still()), true);
+  const late = new Uint8Array(32).fill(9);
+  release(late);
+  await turn();
+  assert.ok(late.every(byte => byte === 0));
+  const done = f.session.finish(true);
+  assert.equal(live(2_500_000, still()), false);
+  await done;
+  assert.equal(attempts, 2);
+  assert.deepEqual(f.events.map(e => [e.type, e.step, e.seq]),
+    [["step", "running", 1], ["step", "phase_2", 2], ["frame", "phase_2", 3], ["exception", "phase_2", 4]]);
+  assert.equal(f.events[2].image, Buffer.from(still()).toString("base64"));
+  assert.notEqual(f.events[3].image, f.events[2].image);
+});
+
+test("video, independent snapshots and fallback share a single wall-clock rate limit", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const f = fixture();
+  f.session.receive(lease);
+  f.session.receive(start);
+  f.connect();
+  await turn();
+  const live = f.liveFrame();
+  live(0);
+  live(0, still());
+  assert.equal(f.events.filter(e => e.type === "frame").length, 1);
+  now = 2499;
+  live(2_500_000);
+  live(2_500_000, still());
+  now = 2500;
+  f.session.checkpoint("motion");
+  await turn();
+  assert.equal(f.calls.filter(c => c === "snap").length, 1);
+  assert.equal(f.events.filter(e => e.type === "frame").length, 1);
+  f.session.receive(lease);
+  now = 5000;
+  live(5_000_000);
+  live(5_000_000, still());
+  assert.equal(f.events.filter(e => e.type === "frame").length, 2);
+  f.session.receive(lease);
+  now = 7501;
+  f.session.checkpoint("idle");
+  await turn();
+  assert.equal(f.calls.filter(c => c === "snap").length, 2);
+  assert.equal(f.events.at(-1)?.type, "frame");
+  f.session.receive(lease);
+  now = 9990;
+  live(9_990_000);
+  f.disconnected();
+  await turn();
+  now = 10002;
+  f.session.checkpoint("fallback");
+  await turn();
+  assert.equal(f.calls.filter(c => c === "snap").length, 3);
+  assert.equal(live(10_000_000, still()), false);
+  await f.session.finish(false);
+});
+
+test("expired, detached, revoked and replaced publishers cannot submit late frames", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const mode of ["detach", "stop", "expired", "aborted", "lost", "replaced", "closed"]) {
+    const f = fixture({ snapshot: async () => null });
+    f.session.receive(lease);
+    f.session.receive(start);
+    f.connect();
+    await turn();
+    const old = f.liveFrame();
+    assert.equal(old(0), true);
+    if (mode === "detach") f.detach();
+    else if (mode === "expired") now += 5001;
+    else if (mode === "aborted") f.controller.abort();
+    else if (mode === "closed") f.session.close();
+    else if (mode === "lost") f.disconnected();
+    else {
+      f.session.receive({ type: "stop" });
+      if (mode === "replaced") {
+        await turn();
+        f.session.receive(lease);
+        f.session.receive({ ...start, ticket: "y".repeat(43) });
+        assert.equal(f.connect(), true);
+        assert.equal(f.liveFrame()(0), true);
+      }
+    }
+    assert.equal(old(0, still()), false, mode);
+    assert.equal(old(2_500_000), false, mode);
+    assert.ok(!f.events.some(e => e.image));
+    f.session.close();
+  }
+});
+
+test("180 regular frames across publishers leave room for one independent failure image", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const f = fixture();
+  for (let i = 0; i < 182; i++) {
+    f.session.receive(lease);
+    if (i % 30 === 0) {
+      f.session.receive(start);
+      f.connect();
+      await turn();
+    }
+    const pts = i % 30 * 2_500_000;
+    assert.equal(f.liveFrame()(pts), true);
+    assert.equal(f.liveFrame()(pts, still()), true);
+    if (i % 30 === 29) {
+      f.disconnected();
+      await turn();
+    }
+    now += 2500;
+  }
+  await f.session.finish(true);
+  assert.equal(f.events.filter(e => e.type === "frame").length, 180);
+  assert.equal(f.events.filter(e => e.type === "exception").length, 1);
+  assert.equal(f.events.at(-1)?.type, "exception");
 });
 
 test("only an active viewer can start a source, and only after the transport is connected", async () => {

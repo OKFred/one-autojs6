@@ -1,4 +1,5 @@
 import { isRecord } from "./protocol.js";
+import { SHOT_INTERVAL, validJpeg, type LiveFrame } from "./task-media-demux.js";
 
 /** Media supplied by the device adapter while it exclusively owns this task. */
 export interface TaskVideoSource {
@@ -23,12 +24,18 @@ export interface TaskPublisher {
 export interface MediaPort {
   send: (message: Record<string, unknown>) => boolean;
   close: () => void;
-  publish: (ticket: string, ready: () => void, lost: () => void) => TaskPublisher;
+  /**
+   * @param ticket One-use publisher authorization.
+   * @param ready Check ownership immediately before starting the connected codec.
+   * @param lost Revert to independent capture on video transport loss.
+   * @param onFrame Check every outgoing frame against its owning viewer generation.
+   * @returns Exclusive publisher for the current task.
+   */
+  publish: (ticket: string, ready: () => boolean, lost: () => void, onFrame: LiveFrame) => TaskPublisher;
   jpeg: (png: Uint8Array, signal: AbortSignal) => Promise<Uint8Array>;
 }
 
 const LEASE_MS = 5000;
-const SHOT_INTERVAL = 2500;
 
 /**
  * @param operation Internal adapter or codec call.
@@ -65,6 +72,8 @@ export class TaskMediaSession implements TaskMedia {
   private timer?: NodeJS.Timeout;
   private ticker?: NodeJS.Timeout;
   private lastShot = -Infinity;
+  private lastAttempt = -Infinity;
+  private videoAt = -Infinity;
   private regularCount = 0;
   private lastPhase?: string;
   private initialGrant?: () => void;
@@ -145,19 +154,31 @@ export class TaskMediaSession implements TaskMedia {
     this.ticket = undefined;
     const generation = this.generation;
     try {
-      const publisher = this.port.publish(ticket, () => {
-        if (this.publisher !== publisher || generation !== this.generation || !this.watching()) return;
+      const current = (): boolean => this.publisher === publisher && this.source === source &&
+        this.generation === generation && this.watching();
+      const publisher: TaskPublisher = this.port.publish(ticket, () => {
+        if (!current() || this.streaming) return false;
         this.streaming = true;
         void Promise.resolve().then(() => {
-          if (this.publisher !== publisher || !this.watching()) return;
+          if (!current()) return;
           return source.start(chunk => {
-            if (this.publisher !== publisher || generation !== this.generation || !this.watching()) return false;
+            if (!current()) return false;
             if (publisher.write(chunk)) return true;
             this.stopPublisher();
             return false;
           });
         }).catch(() => { if (this.publisher === publisher) this.stopPublisher(); });
-      }, () => { if (this.publisher === publisher) this.stopPublisher(); });
+        return true;
+      }, () => { if (this.publisher === publisher) this.stopPublisher(); }, (_pts, jpeg) => {
+        if (!current() || !this.streaming) return false;
+        if (!jpeg) {
+          this.videoAt = performance.now();
+          this.regularShot?.abort();
+        } else if (validJpeg(jpeg) && this.videoAt !== -Infinity) {
+          this.frame(this.step, jpeg);
+        }
+        return current();
+      });
       this.publisher = publisher;
     } catch {
       this.stopPublisher();
@@ -168,6 +189,7 @@ export class TaskMediaSession implements TaskMedia {
   private stopPublisher(): void {
     const publisher = this.publisher;
     this.publisher = undefined;
+    this.videoAt = -Infinity;
     publisher?.stop();
     const source = this.source;
     if (this.streaming && source) {
@@ -217,15 +239,31 @@ export class TaskMediaSession implements TaskMedia {
     return 0;
   }
 
+  /**
+   * @param step Original step for an independent screenshot, or current step for a live still.
+   * @param jpeg Borrowed validated image, wiped by the caller.
+   * @returns Sequence if this authorized regular image was admitted. Never consumes terminal capacity.
+   */
+  private frame(step: string, jpeg: Uint8Array): number {
+    const now = performance.now();
+    if (!this.watching() || this.regularCount >= 180 || now - this.lastShot < SHOT_INTERVAL) return 0;
+    this.lastShot = now;
+    this.regularCount++;
+    return this.emit("frame", step, jpeg);
+  }
+
   /** @param terminal True for the single handoff barrier. @returns Sequence of terminal evidence if sent. */
   private async capture(terminal: boolean): Promise<number> {
     const source = this.source;
     const step = this.step;
     const generation = this.generation;
     if (!source || !this.allowed()) return terminal ? this.emit("missed", "source-unavailable") : 0;
-    if (!terminal && (!this.watching() || this.regularCount >= 180 || this.regularShot ||
-        performance.now() - this.lastShot < SHOT_INTERVAL)) return 0;
-    this.lastShot = performance.now();
+    if (!terminal) {
+      const now = performance.now();
+      if (!this.watching() || this.regularCount >= 180 || this.regularShot ||
+          now - Math.max(this.lastShot, this.lastAttempt, this.videoAt) < SHOT_INTERVAL) return 0;
+      this.lastAttempt = now;
+    }
     const controller = new AbortController();
     if (terminal) this.exceptionShot = controller;
     else this.regularShot = controller;
@@ -237,19 +275,19 @@ export class TaskMediaSession implements TaskMedia {
         try {
           if (!png || controller.signal.aborted || png.length > 8 * 1024 * 1024 || !this.allowed() ||
               this.source !== source || (!terminal && (!this.watching() || generation !== this.generation))) return;
-          return await this.port.jpeg(png, controller.signal);
+          const converted = await this.port.jpeg(png, controller.signal);
+          if (!controller.signal.aborted) return converted;
+          converted.fill(0);
         } finally {
           png?.fill(0);
         }
       }, 2500);
       if (controller.signal.aborted || !this.allowed() || source !== this.source ||
           (!terminal && (!this.watching() || generation !== this.generation))) return 0;
-      if (!jpeg || jpeg.length < 16 || jpeg.length > 256 * 1024 ||
-          jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg.at(-2) !== 0xff || jpeg.at(-1) !== 0xd9) {
+      if (!jpeg || !validJpeg(jpeg)) {
         return terminal ? this.emit("missed", "snapshot-unavailable") : 0;
       }
-      if (!terminal) this.regularCount++;
-      return this.emit(terminal ? "exception" : "frame", step, jpeg);
+      return terminal ? this.emit("exception", step, jpeg) : this.frame(step, jpeg);
     } finally {
       jpeg?.fill(0);
       controller.abort();
