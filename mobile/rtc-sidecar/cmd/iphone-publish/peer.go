@@ -49,38 +49,51 @@ func validOffer(offer string) bool {
  * @returns SDP stripped of the device's TURN socket address, or an error.
  */
 func relayDescription(raw string) (string, error) {
-	return candidateDescription(raw, func(ip net.IP) bool { return ip.Equal(net.IPv4(127, 0, 0, 1)) }, ice.CandidateTypeRelay)
+	return candidateDescription(raw, func(ip net.IP) bool { return ip.Equal(net.IPv4(127, 0, 0, 1)) }, ice.CandidateTypeRelay, false)
 }
 
 /**
  * @param raw Complete SDP.
  * @param allowed Independently approved candidate addresses.
  * @param kind Relay for production, or host only on the configured lab subnet.
- * @returns SDP without related addresses.
+ * @param passive Allow masked host hints only on an incoming LAN task offer.
+ * @returns SDP without related addresses or masked names.
  */
-func candidateDescription(raw string, allowed func(net.IP) bool, kind ice.CandidateType) (string, error) {
+func candidateDescription(raw string, allowed func(net.IP) bool, kind ice.CandidateType, passive bool) (string, error) {
 	lines := strings.Split(raw, "\r\n")
+	out := lines[:0]
 	found := false
-	for i, line := range lines {
+	for _, line := range lines {
 		if strings.ContainsAny(line, "\r\n") {
 			return "", errPeer
 		}
 		text, ok := strings.CutPrefix(line, "a=candidate:")
 		if !ok {
+			out = append(out, line)
 			continue
 		}
 		candidate, err := ice.UnmarshalCandidate(text)
 		if err != nil || candidate.Type() != kind || candidate.NetworkType() != ice.NetworkTypeUDP4 ||
-			!allowed(net.ParseIP(candidate.Address())) || candidate.Port() == 0 || strings.Contains(text, "%") {
+			candidate.Port() == 0 || strings.Contains(text, "%") {
 			return "", errPeer
 		}
-		lines[i], _, _ = strings.Cut(line, " raddr ")
+		if passive && kind == ice.CandidateTypeHost && maskedHostCandidate(text) {
+			// Never resolve a name. Pion authenticates inbound ICE checks and applies
+			// SetRemoteIPFilter to their peer-reflexive source before accepting it.
+			found = true
+			continue
+		}
+		if ip := net.ParseIP(candidate.Address()); ip == nil || !allowed(ip) {
+			return "", errPeer
+		}
+		line, _, _ = strings.Cut(line, " raddr ")
+		out = append(out, line)
 		found = found || candidate.Component() == ice.ComponentRTP
 	}
 	if !found {
 		return "", errPeer
 	}
-	return strings.Join(lines, "\r\n"), nil
+	return strings.Join(out, "\r\n"), nil
 }
 
 /**
@@ -165,23 +178,24 @@ func answer(ctx context.Context, pc *webrtc.PeerConnection, offer string) (strin
 	if pc.GetConfiguration().ICETransportPolicy == webrtc.ICETransportPolicyRelay {
 		filter = relayDescription
 	}
-	return scopedAnswer(ctx, pc, offer, filter)
+	return scopedAnswer(ctx, pc, offer, filter, filter)
 }
 
 /**
  * @param ctx Signaling lifetime.
  * @param pc Video publisher peer.
  * @param offer Complete receive-only offer.
- * @param filter Candidate policy applied independently in both directions.
+ * @param filterOffer Candidate policy for the remote offer.
+ * @param filterAnswer Candidate policy for the local answer.
  * @returns Send-only answer.
  */
-func scopedAnswer(ctx context.Context, pc *webrtc.PeerConnection, offer string, filter func(string) (string, error)) (string, error) {
+func scopedAnswer(ctx context.Context, pc *webrtc.PeerConnection, offer string, filterOffer, filterAnswer func(string) (string, error)) (string, error) {
 	if !validOffer(offer) {
 		return "", errPeer
 	}
-	if filter != nil {
+	if filterOffer != nil {
 		var err error
-		offer, err = filter(offer)
+		offer, err = filterOffer(offer)
 		if err != nil {
 			return "", err
 		}
@@ -206,8 +220,8 @@ func scopedAnswer(ctx context.Context, pc *webrtc.PeerConnection, offer string, 
 	if description == nil || !strings.Contains(description.SDP, "a=sendonly\r\n") || !strings.Contains(description.SDP, "a=candidate:") {
 		return "", errPeer
 	}
-	if filter != nil {
-		return filter(description.SDP)
+	if filterAnswer != nil {
+		return filterAnswer(description.SDP)
 	}
 	return description.SDP, nil
 }

@@ -30,6 +30,40 @@ type taskRoute struct {
 }
 
 var taskName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]$`)
+var maskedHost = regexp.MustCompile(`(?i)^[a-z0-9+/]{1,32} 1 udp ([1-9][0-9]{0,9}) ` +
+	`[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.local ` +
+	`[0-9]{1,5} typ host( (generation|network-id|network-cost) [0-9]{1,10}| ufrag [a-z0-9+/]{1,256})*$`)
+
+/**
+ * Pion temporarily labels every unresolved .local host UDP4. Check the actual
+ * transport, component and UUID before treating the hint as a passive offer.
+ * @param text Candidate body already parsed by ICE.
+ * @returns True only for a browser's masked UDP RTP host.
+ */
+func maskedHostCandidate(text string) bool {
+	match := maskedHost.FindStringSubmatch(text)
+	if match == nil {
+		return false
+	}
+	_, err := strconv.ParseUint(match[1], 10, 31)
+	return err == nil
+}
+
+/**
+ * @param raw Incoming browser offer.
+ * @returns Validated SDP with LAN mDNS hints removed before ICE sees them.
+ */
+func (r taskRoute) filterOffer(raw string) (string, error) {
+	return candidateDescription(raw, r.remote, r.kind, r.kind == ice.CandidateTypeHost)
+}
+
+/**
+ * @param raw Outbound device answer.
+ * @returns Validated SDP containing only explicit permitted addresses.
+ */
+func (r taskRoute) filterAnswer(raw string) (string, error) {
+	return candidateDescription(raw, r.remote, r.kind, false)
+}
 
 /**
  * @param ctx Session lifetime.
@@ -180,9 +214,7 @@ func taskSession() error {
 		return err
 	}
 	defer pc.Close()
-	response, err := scopedAnswer(ctx, pc, offer, func(s string) (string, error) {
-		return candidateDescription(s, route.remote, route.kind)
-	})
+	response, err := scopedAnswer(ctx, pc, offer, route.filterOffer, route.filterAnswer)
 	if err != nil {
 		return err
 	}
