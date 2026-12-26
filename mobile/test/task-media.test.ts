@@ -2,11 +2,28 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
 import { TaskMediaSession, type TaskVideoSource } from "../src/task-media.js";
-import { mediaEndpoints } from "../src/task-media-host.js";
+import { codecEnvironment, mediaEndpoints } from "../src/task-media-host.js";
 import { parseDeviceTaskRequest } from "../src/protocol.js";
 
 const lease = { type: "lease", live: true };
 const start = { type: "start", ticket: "x".repeat(43) };
+
+test("ART receives boot jars from trusted system partitions and no unrelated environment", () => {
+  const BOOTCLASSPATH = "/apex/com.android.art/javalib/core-oj.jar:/system/framework/framework.jar";
+  const DEX2OATBOOTCLASSPATH = "/apex/com.android.art/javalib/core-oj.jar";
+  const jar = "/private/bridge.jar";
+  assert.deepEqual(codecEnvironment(jar, {
+    BOOTCLASSPATH, DEX2OATBOOTCLASSPATH, ANDROID_ART_ROOT: "/apex/com.android.art",
+    CLASSPATH: "/data/other.jar", AUTOJS6_REPORT_TOKEN: "private", LD_PRELOAD: "/data/other.so",
+  }), {
+    CLASSPATH: jar, PATH: "/system/bin", ANDROID_ROOT: "/system", ANDROID_DATA: "/data",
+    BOOTCLASSPATH, DEX2OATBOOTCLASSPATH, ANDROID_ART_ROOT: "/apex/com.android.art",
+  });
+  for (const path of ["/data/other.jar", "/system/../data/other.jar", "/apex/lib.so", "/system/demo.jar:"]) {
+    assert.throws(() => codecEnvironment(jar, { BOOTCLASSPATH: path }));
+  }
+  assert.throws(() => codecEnvironment(jar, { ANDROID_ART_ROOT: "/data/app" }));
+});
 
 /** @param override Snapshot adapter overrides. @returns An isolated in-process task and its observations. */
 function fixture(override: Partial<TaskVideoSource> = {}) {

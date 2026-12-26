@@ -51,17 +51,39 @@ function verified(host: MediaHost, file: string): string {
 }
 
 /**
+ * Android 13 ART aborts before main when its boot image and DEX class paths are missing.
+ * @param jar Manifest-verified release bridge.
+ * @param system Android environment inherited from the supervisor.
+ * @returns Only fixed runtime fields and system paths. Never pass task or management secrets.
+ */
+export function codecEnvironment(jar: string, system: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    CLASSPATH: jar, PATH: "/system/bin", ANDROID_ROOT: "/system", ANDROID_DATA: "/data",
+  };
+  const systemPath = /^\/(?:apex|system|system_ext|product|vendor)\/[a-zA-Z0-9+_./-]+$/;
+  for (const key of ["ANDROID_RUNTIME_ROOT", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+    "ANDROID_TZDATA_ROOT", "BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH"]) {
+    const value = system[key];
+    if (!value) continue;
+    const jars = key.endsWith("CLASSPATH");
+    for (const entry of jars ? value.split(":") : [value]) {
+      if (!systemPath.test(entry) || entry.includes("..") || (jars && !entry.endsWith(".jar"))) {
+        throw new Error("Invalid Android runtime path");
+      }
+    }
+    env[key] = value;
+  }
+  return env;
+}
+
+/**
  * @param jar Trusted release bridge.
  * @param mode Fixed internal operation.
- * @returns One private, non-networked codec. Do not inherit deployment secrets.
+ * @returns One private, non-networked codec.
  */
 function codec(jar: string, mode: "--snapshot" | "--live") {
   return spawn("/system/bin/app_process", ["/system/bin", "com.okfred.iphone.MediaBridge", mode], {
-    stdio: ["pipe", "pipe", "ignore"], env: {
-      CLASSPATH: jar, PATH: "/system/bin", ANDROID_ROOT: "/system", ANDROID_DATA: "/data",
-      ANDROID_RUNTIME_ROOT: process.env.ANDROID_RUNTIME_ROOT, ANDROID_ART_ROOT: process.env.ANDROID_ART_ROOT,
-      ANDROID_I18N_ROOT: process.env.ANDROID_I18N_ROOT, ANDROID_TZDATA_ROOT: process.env.ANDROID_TZDATA_ROOT,
-    },
+    stdio: ["pipe", "pipe", "ignore"], env: codecEnvironment(jar, process.env),
   });
 }
 
