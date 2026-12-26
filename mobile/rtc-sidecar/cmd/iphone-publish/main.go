@@ -383,6 +383,12 @@ func main() {
 	if path == "" {
 		os.Exit(2)
 	}
+	if path == "--task" {
+		if err := taskSession(); err != nil && !errors.Is(err, errStop) {
+			os.Exit(1)
+		}
+		return
+	}
 	stats, err := run(path)
 	if err != nil && !errors.Is(err, errStop) {
 		os.Exit(1)

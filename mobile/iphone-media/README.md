@@ -15,6 +15,17 @@
 
 在本目录运行 `node dynamic.mjs` 再运行 `node build.mjs --dynamic`。FFmpeg 以软件编码生成 60 帧、每秒 15 帧的滚动样本，输出到忽略目录 `dist/dynamic`。上方 16 格黑白方块按高位在左记录帧号，下方两个数字分别为帧号和累计毫秒。原始 HEVC 样本 `source.bin` 只有首帧为 IDR。软件解码、缩放并重编码的 `encoded.bin` 可从第 0、15、30、45 帧开始逐帧核对。构建还检查两份文件的协议、队列阻塞和静止输入。此测试不运行 Android 硬件。
 
+## 受控任务接入
+
+移动端发布包同时携带 `bin/task-media.jar` 和 `bin/task-video-android-arm64`。启动前校验清单摘要。构建依赖 JDK 17+、Android SDK 33 和 Build Tools。浏览器只能观看，不能利用媒体通道操作设备。
+
+- 设备管理环境设置 `AUTOJS6_TASK_MEDIA=1`。设备固有 `AUTOJS6_REPORT_URL` 必须与当前环境的 HTTPS 上报地址完全一致，路径为 `/api/v1/admin/mobile/device`。控制端以设备身份连接同源 WSS，复用既有 visitor 配置和设备凭据。初次握手可等待任务快照入库，已升级通道失联后不重连，不重新下发任务。
+- 生产中继仅支持 `turns` 经 TCP，默认与上报主机同名。需要单独中继时，在设备管理环境设置 `AUTOJS6_MEDIA_TURN_HOST` 为受信任的主机名。中继候选须属于该主机的公网 IPv4 地址。仅在隔离验收时可用 `AUTOJS6_MEDIA_LAN_CIDR` 指定设备与观看端共同所在的 /24 至 /30 私网段，并在 Gate 明确启用内网模式。信令需提供同网段的 IPv4 host 候选。缺少可用视频路径时独立关键帧通道仍可使用。
+- 设备适配器在独占会话内调用 `ctx.media?.register({ start, stop, snapshot })`。只有视频通道建立成功后才会收到 `start(onFrame)`。按上述大端格式传入 HEVC，回调返回 false 或收到 `stop()` 时立即关闭视频源。静止时等待真实输入，无需重复推帧。上游失败时让 start 的 Promise 拒绝，stop 必须幂等。
+- `snapshot()` 从该会话返回一张内存 PNG，最多 8 MiB。框架使用 `--snapshot` 对独立管道中的大端 u32 长度和 PNG 进行校验，缩放为宽度不超过 480 的 JPEG，最多 256 KiB。普通截图需要正在观看的租约，每任务最多 180 张，间隔至少 2.5 秒。步骤只传固定状态码，禁止加入用户输入或凭据。
+- 独占会话释放前调用 `await ctx.media?.finish(failed)`，随后注销来源。异常时即使无人观看，只要设备授权仍有效也会自动尝试一次现场截图。上传失败、超时或设备已经交接都不补拍。异常证据不改变业务状态。正常和异常截图都可能包含屏幕上可见的个人信息。
+- 回滚前停止新任务和媒体接入，核对执行位、队列和待回传消息，保留现有设备配置及已确认的健康版本。客户端启动或健康检查失败时，原有 supervisor 负责恢复上一个健康版本和环境。需要手工退回时使用已验证的旧客户端、匹配的环境模板与场景引用，禁用媒体及不支持严格绑定的远程任务。复核设备心跳与队列，禁止重新执行已派发请求。
+
 ## 本地构建与样例
 
 从 `mobile/iphone-media/` 运行。准备支持 `javac --release 17` 的 JDK、Android SDK platform 33、包含 D8 的 Build Tools、Node.js，设置 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME`。生成和检查样例另需带 libx265 和 H.264 解码器的 FFmpeg。下列重定向使用支持二进制的 POSIX shell。

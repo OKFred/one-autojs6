@@ -17,6 +17,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.FileDescriptor;
@@ -511,7 +512,42 @@ public final class MediaBridge {
         watchdog.start();
     }
 
-    /** @param args --probe, --calculator, --live or --transcode WIDTH HEIGHT @returns nothing, exits nonzero on failure. */
+    /** @returns nothing. Reduce one in-memory PNG to a bounded JPEG without forwarding metadata. */
+    private static void snapshot() throws Exception {
+        int size = input.readInt();
+        if (size < 24 || size > 8 * 1024 * 1024) throw new IOException("snapshot-size");
+        byte[] png = new byte[size];
+        input.readFully(png);
+        if (input.read() != -1 || ByteBuffer.wrap(png).getLong() != 0x89504e470d0a1a0aL) {
+            throw new IOException("snapshot-framing");
+        }
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(png, 0, size, bounds);
+        int w = bounds.outWidth, h = bounds.outHeight;
+        if (w < 320 || w > 1440 || h < w || h > 3200 || h * 2 > w * 5) throw new IOException("snapshot-layout");
+        Bitmap raw = BitmapFactory.decodeByteArray(png, 0, size);
+        Arrays.fill(png, (byte) 0);
+        if (raw == null || w != raw.getWidth() || h != raw.getHeight()) throw new IOException("snapshot-pixels");
+        int target = Math.min(w, 480);
+        Bitmap scaled = Bitmap.createScaledBitmap(raw, target, Math.round((float) h * target / w), true);
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            for (int quality : new int[] {84, 66, 48}) {
+                bytes.reset();
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, bytes)) throw new IOException("snapshot-jpeg");
+                if (bytes.size() < 1 || bytes.size() > 256 * 1024) continue;
+                bytes.writeTo(new FileOutputStream(FileDescriptor.out));
+                return;
+            }
+            throw new IOException("snapshot-limit");
+        } finally {
+            if (scaled != raw) scaled.recycle();
+            raw.recycle();
+        }
+    }
+
+    /** @param args --probe, --calculator, --live, --snapshot or --transcode WIDTH HEIGHT @returns nothing, exits nonzero on failure. */
     public static void main(String[] args) {
         boolean calculator = args.length == 1 && "--calculator".equals(args[0]);
         boolean live = args.length == 1 && "--live".equals(args[0]);
@@ -519,6 +555,8 @@ public final class MediaBridge {
         try {
             if (args.length == 1 && "--probe".equals(args[0])) {
                 new FileOutputStream(FileDescriptor.out).write((probe() + "\n").getBytes(StandardCharsets.UTF_8));
+            } else if (args.length == 1 && "--snapshot".equals(args[0])) {
+                snapshot();
             } else if (live) {
                 LiveVideo.Source pipe = new LiveVideo.Source(input);
                 new MediaBridge(new LiveVideo.Format(pipe.reader.config)).live(pipe);

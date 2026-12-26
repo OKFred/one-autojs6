@@ -571,6 +571,7 @@ export class TaskOrchestrator {
     const { definition, startedAt, timeoutMs } = check;
     if (definition.kind === "client") {
       await runClientTaskLifecycle({
+        sessionId: this.sessionId,
         request,
         enqueuedAt,
         startedAt,

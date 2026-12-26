@@ -17,6 +17,7 @@ import {
   type ScenarioScriptDefinition,
 } from "@this-time-tech/rpa-mobile-protocol";
 import type { TaskStatus } from "./protocol.js";
+import type { TaskMedia } from "./task-media.js";
 
 /** AutoJS6 或客户端场景脚本的标准化执行结果。 */
 export interface ScenarioScriptExecutionResult {
@@ -39,6 +40,7 @@ export interface ScenarioAutoJsRunOptions {
 
 /** 传递给场景 `kind: "client"` ESM 模块 `executeTask(ctx)` 的运行上下文。 */
 export interface ScenarioClientTaskContext {
+  readonly media?: TaskMedia;
   readonly taskId: string;
   readonly deviceId: string;
   readonly scriptId: string;

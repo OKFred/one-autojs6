@@ -5,6 +5,7 @@ import dotenv from "dotenv";
 import mqtt from "mqtt";
 import { LocalTaskBridge } from "./local-task-bridge.js";
 import { claimScenarioTask } from "./scenario-admission.js";
+import { openTaskMedia } from "./task-media-host.js";
 
 import { AdbKeyboardManager } from "./adb-keyboard.js";
 import { AutoJsRunner, createSuRootCommandPort } from "./autojs-runner.js";
@@ -266,6 +267,16 @@ const taskOrchestrator = new TaskOrchestrator({
   rawConfig,
   resultSink: localBridge,
   claimScenarioTask: request => claimScenarioTask(sharedStateDirectory, request),
+  openMedia: process.env.AUTOJS6_TASK_MEDIA === "1" ? (request, sessionId, signal) => openTaskMedia({
+    managementUrl: process.env.AUTOJS6_REPORT_URL,
+    reportUrl: config.report.httpBaseUrl,
+    reportToken,
+    visitor: gateVisitor,
+    root: mobileRoot,
+    files: releaseManifest.files,
+    relayHost: process.env.AUTOJS6_MEDIA_TURN_HOST,
+    lan: process.env.AUTOJS6_MEDIA_LAN_CIDR,
+  }, request, sessionId, signal) : undefined,
   scenarioPort: localBridge,
   isExclusiveTask: id => localBridge.isExclusive(id),
   autoJsRunner,

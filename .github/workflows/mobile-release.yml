@@ -29,6 +29,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter one-autojs6-mobile typecheck
       - run: pnpm --filter one-autojs6-mobile test
+      - name: Check Android media build inputs
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-33/android.jar" || sdkmanager "platforms;android-33"
       - name: Build immutable artifact
         id: artifact
         run: |

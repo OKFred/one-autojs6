@@ -49,6 +49,16 @@ func validOffer(offer string) bool {
  * @returns SDP stripped of the device's TURN socket address, or an error.
  */
 func relayDescription(raw string) (string, error) {
+	return candidateDescription(raw, func(ip net.IP) bool { return ip.Equal(net.IPv4(127, 0, 0, 1)) }, ice.CandidateTypeRelay)
+}
+
+/**
+ * @param raw Complete SDP.
+ * @param allowed Independently approved candidate addresses.
+ * @param kind Relay for production, or host only on the configured lab subnet.
+ * @returns SDP without related addresses.
+ */
+func candidateDescription(raw string, allowed func(net.IP) bool, kind ice.CandidateType) (string, error) {
 	lines := strings.Split(raw, "\r\n")
 	found := false
 	for i, line := range lines {
@@ -60,8 +70,8 @@ func relayDescription(raw string) (string, error) {
 			continue
 		}
 		candidate, err := ice.UnmarshalCandidate(text)
-		if err != nil || candidate.Type() != ice.CandidateTypeRelay || candidate.NetworkType() != ice.NetworkTypeUDP4 ||
-			candidate.Address() != loopback || candidate.Port() == 0 || strings.Contains(text, "%") {
+		if err != nil || candidate.Type() != kind || candidate.NetworkType() != ice.NetworkTypeUDP4 ||
+			!allowed(net.ParseIP(candidate.Address())) || candidate.Port() == 0 || strings.Contains(text, "%") {
 			return "", errPeer
 		}
 		lines[i], _, _ = strings.Cut(line, " raddr ")
@@ -80,6 +90,17 @@ func relayDescription(raw string) (string, error) {
  * @returns Peer, publication track and connection notification, or an error.
  */
 func newPeer(config webrtc.Configuration, stop context.CancelCauseFunc) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, <-chan struct{}, error) {
+	return scopedPeer(config, stop, net.IP.IsLoopback, func(ip net.IP) bool { return ip.Equal(net.IPv4(127, 0, 0, 1)) })
+}
+
+/**
+ * @param config Validated transport.
+ * @param stop Session cancellation.
+ * @param local Approved interfaces.
+ * @param remote Approved addresses.
+ * @returns Single send-only peer with no audio or data.
+ */
+func scopedPeer(config webrtc.Configuration, stop context.CancelCauseFunc, local, remote func(net.IP) bool) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, <-chan struct{}, error) {
 	var engine webrtc.MediaEngine
 	codec := webrtc.RTPCodecCapability{
 		MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
@@ -93,8 +114,8 @@ func newPeer(config webrtc.Configuration, stop context.CancelCauseFunc) (*webrtc
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	settings.SetIPFilter(net.IP.IsLoopback)
-	settings.SetRemoteIPFilter(func(ip net.IP) bool { return ip.Equal(net.IPv4(127, 0, 0, 1)) })
+	settings.SetIPFilter(local)
+	settings.SetRemoteIPFilter(remote)
 	api := webrtc.NewAPI(webrtc.WithMediaEngine(&engine), webrtc.WithSettingEngine(settings))
 	track, err := webrtc.NewTrackLocalStaticRTP(codec, "screen", "iphone")
 	if err != nil {
@@ -140,13 +161,27 @@ func newPeer(config webrtc.Configuration, stop context.CancelCauseFunc) (*webrtc
  * @returns Answer including ICE candidates.
  */
 func answer(ctx context.Context, pc *webrtc.PeerConnection, offer string) (string, error) {
+	var filter func(string) (string, error)
+	if pc.GetConfiguration().ICETransportPolicy == webrtc.ICETransportPolicyRelay {
+		filter = relayDescription
+	}
+	return scopedAnswer(ctx, pc, offer, filter)
+}
+
+/**
+ * @param ctx Signaling lifetime.
+ * @param pc Video publisher peer.
+ * @param offer Complete receive-only offer.
+ * @param filter Candidate policy applied independently in both directions.
+ * @returns Send-only answer.
+ */
+func scopedAnswer(ctx context.Context, pc *webrtc.PeerConnection, offer string, filter func(string) (string, error)) (string, error) {
 	if !validOffer(offer) {
 		return "", errPeer
 	}
-	relay := pc.GetConfiguration().ICETransportPolicy == webrtc.ICETransportPolicyRelay
-	if relay {
+	if filter != nil {
 		var err error
-		offer, err = relayDescription(offer)
+		offer, err = filter(offer)
 		if err != nil {
 			return "", err
 		}
@@ -171,8 +206,8 @@ func answer(ctx context.Context, pc *webrtc.PeerConnection, offer string) (strin
 	if description == nil || !strings.Contains(description.SDP, "a=sendonly\r\n") || !strings.Contains(description.SDP, "a=candidate:") {
 		return "", errPeer
 	}
-	if relay {
-		return relayDescription(description.SDP)
+	if filter != nil {
+		return filter(description.SDP)
 	}
 	return description.SDP, nil
 }
