@@ -454,6 +454,9 @@ try {
     "node_modules/.bin",
     "node_modules/.modules.yaml",
     "node_modules/.pnpm/node_modules/.bin",
+    "node_modules/dotenv/README.md",
+    "node_modules/dotenv/README-es.md",
+    "node_modules/ip-address/README.md",
   ]) {
     fs.rmSync(path.join(releaseRoot, deployMetadata), {
       recursive: true,
