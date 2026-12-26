@@ -263,6 +263,9 @@ function childEnvironment(descriptor, readyFile) {
     "AUTOJS6_REPORT_TOKEN",
     "AUTOJS6_GATE_VISITOR_PORT",
     "AUTOJS6_GATE_VISITOR_CA_FILE",
+    "AUTOJS6_TASK_MEDIA",
+    "AUTOJS6_MEDIA_TURN_HOST",
+    "AUTOJS6_MEDIA_LAN_CIDR",
   ]);
   for (const key of protectedManagementKeys) {
     if (Object.hasOwn(environmentSecrets, key)) {

@@ -8,6 +8,7 @@ import path from "node:path";
 import tls from "node:tls";
 import WebSocket, { WebSocketServer } from "ws";
 import { createGateVisitor } from "../src/gate-visitor.js";
+import { openTaskMedia, MEDIA_JAR } from "../src/task-media-host.js";
 import { DeviceOpsExecutor } from "../src/ops-executor.js";
 import { DeviceOpsSessionManager } from "../src/ops-session.js";
 
@@ -186,6 +187,32 @@ try {
   assert.equal(upgrade.headers.authorization, "Device fixture");
   const [hello] = await once(socket, "message", { signal: socketSignal });
   assert.equal(JSON.parse(hello.toString()).type, "hello");
+  const mediaConnection = once(ws, "connection", { signal: socketSignal });
+  const media = openTaskMedia({
+    reportUrl: base, managementUrl: base, reportToken: "fixture", visitor, root: state, files: { [MEDIA_JAR]: "a".repeat(64) },
+  }, {
+    protocolVersion: 2, taskId: "sc_00000001", traceId: "trace_123456", deviceId: "phone-001",
+    scriptId: "demo.unit", scriptVersion: 1, params: {}, timeoutMs: 1000,
+    createdAt: 1000, expiresAt: 2000, priority: "LOW", preemptRunning: false,
+    scenario: { bundleId: "demo-unit", bundleVersion: "v1.0.1", artifactSha256: "a".repeat(64) },
+  }, "scheduler_01", new AbortController().signal);
+  assert.ok(media);
+  const [control, request] = await mediaConnection;
+  assert.equal(request.url, "/api/v1/mobile-media/control/sc_00000001");
+  assert.equal(request.headers.origin, undefined);
+  assert.equal(request.headers.authorization, "Device fixture");
+  assert.equal(request.headers["sec-websocket-protocol"], "gate.media.v1");
+  assert.equal(request.headers["x-session-id"], "scheduler_01");
+  assert.equal(request.headers["x-trace-id"], "trace_123456");
+  assert.equal(request.headers["x-device-id"], "phone-001");
+  control.send(JSON.stringify({ type: "lease", live: false }));
+  const [first] = await once(control, "message", { signal: socketSignal });
+  assert.equal(JSON.parse(first.toString()).type, "step");
+  const pending = media.finish(true);
+  const [miss] = await once(control, "message", { signal: socketSignal });
+  assert.equal(JSON.parse(miss.toString()).type, "missed");
+  control.send(JSON.stringify({ type: "ack", seq: 2 }));
+  await pending;
   await assert.rejects(platform.fetch(report, post), /self.signed|certificate/i);
   assert.deepEqual(tls.getCACertificates(), previous);
   console.log("Gate visitor HTTPS, signed download and WSS checks passed");

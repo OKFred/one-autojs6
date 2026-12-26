@@ -11,11 +11,13 @@ import {
   parseScenarioBundleManifest,
   parseScenarioBundleReference,
   validateScenarioParamsAgainstSchema,
+  type ScenarioBinding,
   type ScenarioBundleManifest,
   type ScenarioBundleReference,
   type ScenarioScriptDefinition,
 } from "@this-time-tech/rpa-mobile-protocol";
 import type { TaskStatus } from "./protocol.js";
+import type { TaskMedia } from "./task-media.js";
 
 /** AutoJS6 或客户端场景脚本的标准化执行结果。 */
 export interface ScenarioScriptExecutionResult {
@@ -38,6 +40,7 @@ export interface ScenarioAutoJsRunOptions {
 
 /** 传递给场景 `kind: "client"` ESM 模块 `executeTask(ctx)` 的运行上下文。 */
 export interface ScenarioClientTaskContext {
+  readonly media?: TaskMedia;
   readonly taskId: string;
   readonly deviceId: string;
   readonly scriptId: string;
@@ -67,8 +70,20 @@ export interface ScenarioClientModule {
   ) => string | null | undefined;
 }
 
+/**
+ * 将安装时核验过的清单摘要保存在包外，旧版客户端仍能按原文件列表回滚。
+ * @param directory 安装目录。
+ * @param sha256 已验证的归档摘要。
+ * @returns 只对应此版本与摘要的本地收据路径。
+ */
+export function scenarioManifestReceipt(directory: string, sha256: string): string {
+  if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error("Invalid scenario digest");
+  return path.join(path.dirname(directory), ".receipts", sha256);
+}
+
 /** 已加载并完成完整性校验的单个场景脚本条目。 */
 export interface LoadedScenarioScript {
+  readonly binding?: ScenarioBinding;
   readonly bundleId: string;
   readonly bundleVersion: string;
   readonly bundleDirectory: string;
@@ -281,6 +296,9 @@ export async function verifyScenarioBundleDirectory(
   }
   const artifactDigestPath = path.join(bundleDirectory, ".artifact-sha256");
   if (expected.artifactSha256 && fs.existsSync(artifactDigestPath)) {
+    if (!fs.lstatSync(artifactDigestPath).isFile()) {
+      throw new ScenarioBundleError("SCENARIO_IMMUTABILITY_VIOLATION", "Invalid artifact receipt");
+    }
     const installedDigest = fs.readFileSync(artifactDigestPath, "utf8").trim();
     if (installedDigest && installedDigest !== expected.artifactSha256) {
       throw new ScenarioBundleError(
@@ -324,6 +342,15 @@ export async function verifyScenarioBundleDirectory(
       "SCENARIO_VERSION_MISMATCH",
       `Scenario bundleVersion mismatch: expected ${expected.bundleVersion}, got ${manifest.bundleVersion}`,
     );
+  }
+  if (expected.artifactSha256 && manifest.scripts.some(script => script.control?.mode === "remote")) {
+    const receipt = scenarioManifestReceipt(bundleDirectory, expected.artifactSha256);
+    if (!fs.existsSync(artifactDigestPath)
+        || fs.readFileSync(artifactDigestPath, "utf8").trim() !== expected.artifactSha256
+        || !fs.existsSync(receipt) || !fs.lstatSync(receipt).isFile()
+        || fs.readFileSync(receipt, "utf8").trim() !== await sha256ScenarioFile(manifestPath)) {
+      throw new ScenarioBundleError("SCENARIO_IMMUTABILITY_VIOLATION", "Unverified remote scenario manifest");
+    }
   }
   const actualFiles = listScenarioBundleFiles(bundleDirectory);
   const declaredFiles = Object.keys(manifest.files).sort();
@@ -481,6 +508,9 @@ export async function activateScenarioBundles(
           ? await importScenarioClientModule(entryPath, script.scriptId)
           : undefined;
       const loadedScript: LoadedScenarioScript = {
+        ...(script.control?.mode === "remote" && options.verifyFileDigests !== false ? {
+          binding: { bundleId: ref.bundleId, bundleVersion: ref.bundleVersion, artifactSha256: ref.artifactSha256 },
+        } : {}),
         bundleId: manifest.bundleId,
         bundleVersion: manifest.bundleVersion,
         bundleDirectory,

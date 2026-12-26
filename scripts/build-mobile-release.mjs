@@ -272,6 +272,17 @@ try {
     temporaryRoot,
     "rtc-datachannel-android-arm64",
   );
+  const videoPublisher = path.join(temporaryRoot, "task-video-android-arm64");
+  const mediaBridge = path.join(mobileRoot, "iphone-media");
+  execFileSync(process.execPath, ["build.mjs"], { cwd: mediaBridge, stdio: "inherit" });
+  execFileSync("go", [
+    "build", "-mod=readonly", "-buildvcs=false", "-trimpath",
+    "-ldflags=-checklinkname=0 -s -w", "-o", videoPublisher, "./cmd/iphone-publish",
+  ], {
+    cwd: rtcSidecarRoot,
+    env: { ...process.env, GOOS: "android", GOARCH: "arm64", CGO_ENABLED: "0" },
+    stdio: "inherit",
+  });
   execFileSync("go", ["test", "./..."], {
     cwd: rtcSidecarRoot,
     stdio: "inherit",
@@ -403,6 +414,7 @@ try {
     "src",
     "test",
     "rtc-sidecar",
+    "iphone-media",
     "bootstrap",
     "logs",
     "state",
@@ -442,6 +454,9 @@ try {
     "node_modules/.bin",
     "node_modules/.modules.yaml",
     "node_modules/.pnpm/node_modules/.bin",
+    "node_modules/dotenv/README.md",
+    "node_modules/dotenv/README-es.md",
+    "node_modules/ip-address/README.md",
   ]) {
     fs.rmSync(path.join(releaseRoot, deployMetadata), {
       recursive: true,
@@ -477,6 +492,8 @@ try {
   );
   fs.mkdirSync(path.dirname(packagedSidecarPath), { recursive: true });
   fs.copyFileSync(builtSidecarPath, packagedSidecarPath);
+  fs.copyFileSync(videoPublisher, path.join(releaseRoot, "bin", "task-video-android-arm64"));
+  fs.copyFileSync(path.join(mediaBridge, "dist", "iphone-media.jar"), path.join(releaseRoot, "bin", "task-media.jar"));
   const forbidden = listFiles(releaseRoot).filter(
     (filePath) =>
       /^(\.env|logs|state|test|src)(\/|$)/.test(filePath) ||

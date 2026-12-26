@@ -15,6 +15,7 @@ import {
   type RegisteredTaskScript,
 } from "./task-registry.js";
 import type { DeviceTaskStateSnapshot } from "./task-state.js";
+import type { TaskMediaSession } from "./task-media.js";
 
 /** 任务终态记录窄端口（由 `TaskResultOutboxDispatcher` 实现）。 */
 export interface TaskResultSinkPort {
@@ -54,6 +55,8 @@ export interface TaskOrchestratorOptions {
   resultSink: TaskResultSinkPort;
   autoJsRunner: AutoJsRunnerPort;
   onStateSnapshot: (snapshot: DeviceTaskStateSnapshot) => void;
+  claimScenarioTask?: (request: DeviceTaskRequest) => boolean;
+  openMedia?: (request: DeviceTaskRequest, sessionId: string, signal: AbortSignal) => TaskMediaSession | undefined;
   registry?: TaskRegistryPort;
   scenarioPort?: ScenarioExecutionPort;
   networkRouting?: NetworkRoutingTaskPort;
@@ -210,6 +213,7 @@ export function resolveClientTaskOutcome(
  * @returns 已按中断原因归一化的结果。
  */
 export async function invokeScenarioClientTask(input: {
+  media?: TaskMediaSession;
   deviceId: string;
   stateDirectory: string;
   sharedStateDirectory: string;
@@ -222,9 +226,15 @@ export async function invokeScenarioClientTask(input: {
 }): Promise<{ status: TaskStatus; code: string; message: string; data: unknown }> {
   const { clientState, scenarioScript, timeoutMs, scenarioPort, autoJsRunner } = input;
   const { request, abort } = clientState;
+  const media = input.media;
+  let failed = true;
   try {
     abort.signal.throwIfAborted();
     const result = await scenarioPort.executeClientTask(request.scriptId, {
+      ...(media ? { media: {
+        register: source => media.register(source),
+        finish: interrupted => media.finish(interrupted),
+      } } : {}),
       taskId: request.taskId,
       deviceId: input.deviceId,
       scriptId: request.scriptId,
@@ -237,6 +247,7 @@ export async function invokeScenarioClientTask(input: {
       config: input.rawConfig,
       signal: abort.signal,
       reportCheckpoint: (cp) => {
+        media?.checkpoint(cp.phase);
         if (typeof cp.phase === "string") clientState.checkpointPhase = cp.phase;
         if (typeof cp.sideEffectMayHaveOccurred === "boolean") {
           clientState.sideEffectMayHaveOccurred ||= cp.sideEffectMayHaveOccurred;
@@ -254,12 +265,15 @@ export async function invokeScenarioClientTask(input: {
           getCancelReason: () => clientState.cancelReason,
           runOptions,
           onCheckpointState: (update) => {
+            media?.checkpoint(update.phase);
             clientState.checkpointPhase = update.phase;
             if (update.sideEffectCommitted) clientState.sideEffectCommitted = true;
           },
         }),
     });
-    return resolveClientTaskOutcome(clientState, timeoutMs, result);
+    const resolved = resolveClientTaskOutcome(clientState, timeoutMs, result);
+    failed = resolved.status !== "SUCCESS";
+    return resolved;
   } catch (error) {
     const aborted = abort.signal.aborted &&
       (error === abort.signal.reason || (error instanceof Error && error.name === "AbortError"));
@@ -271,6 +285,7 @@ export async function invokeScenarioClientTask(input: {
     });
   } finally {
     clientState.isCleaningUp = true;
+    await media?.finish(failed);
   }
 }
 
@@ -280,6 +295,7 @@ export async function invokeScenarioClientTask(input: {
  * @returns 清理和终态通知完成后兑现的 Promise。
  */
 export async function runClientTaskLifecycle(input: {
+  sessionId: string;
   request: DeviceTaskRequest;
   enqueuedAt: number;
   startedAt: number;
@@ -337,6 +353,7 @@ export async function runClientTaskLifecycle(input: {
   let outcome: { status: TaskStatus; code: string; message: string; data: unknown };
   try {
     outcome = await invokeScenarioClientTask({
+      media: request.scenario ? opts.openMedia?.(request, input.sessionId, clientState.abort.signal) : undefined,
       deviceId: opts.deviceId,
       stateDirectory: opts.stateDirectory,
       sharedStateDirectory: opts.sharedStateDirectory,

@@ -23,6 +23,7 @@ import {
 import {
   ScenarioBundleError,
   resolveScenarioBundleDirectory,
+  scenarioManifestReceipt,
   verifyScenarioBundleDirectory,
 } from "./scenario-bundle-loader.js";
 
@@ -503,6 +504,12 @@ export class DeploymentManager {
         `${reference.artifactSha256}\n`,
       );
       fs.mkdirSync(path.dirname(bundleDirectory), { recursive: true });
+      if (manifest.scripts.some(script => script.control?.mode === "remote")) {
+        const receipt = scenarioManifestReceipt(bundleDirectory, reference.artifactSha256);
+        fs.mkdirSync(path.dirname(receipt), { recursive: true, mode: 0o700 });
+        const manifestDigest = await sha256File(path.join(temporaryDirectory, "scenario-manifest.json"));
+        writeAtomic(receipt, manifestDigest + "\n");
+      }
       if (fs.existsSync(bundleDirectory)) {
         fs.rmSync(bundleDirectory, { recursive: true, force: true });
       }

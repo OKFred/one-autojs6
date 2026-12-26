@@ -23,6 +23,7 @@ export interface RegisteredTaskScript {
   defaultTimeoutMs: number;
   maxTimeoutMs: number;
   source?: "builtin" | "scenario";
+  scenario?: LoadedScenarioScript["binding"];
   bundleId?: string;
   bundleVersion?: string;
   bundleDirectory?: string;
@@ -138,6 +139,7 @@ function toRegisteredScenarioScript(
     defaultTimeoutMs: loaded.definition.defaultTimeoutMs,
     maxTimeoutMs: loaded.definition.maxTimeoutMs,
     source: "scenario",
+    ...(loaded.binding ? { scenario: loaded.binding } : {}),
     bundleId: loaded.bundleId,
     bundleVersion: loaded.bundleVersion,
     bundleDirectory: loaded.bundleDirectory,

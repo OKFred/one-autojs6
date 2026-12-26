@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { matchesScenarioDispatch } from "@this-time-tech/rpa-mobile-protocol";
 
 import type { AutoJsTaskHandle } from "./autojs-runner.js";
 import { parseDeviceTaskRequest, type DeviceTaskRequest, type TaskStatus } from "./protocol.js";
@@ -40,6 +41,7 @@ export class TaskOrchestrator {
 
   private readonly taskQueue: QueuedDeviceTask[] = [];
   private readonly queuedTaskIds = new Set<string>();
+  private readonly localRequests = new WeakSet<DeviceTaskRequest>();
   /** 终态和拒绝不解除防重放保护；只保留有效期内的调度请求 ID。 */
   private readonly admissionExpiries = new Map<string, number>();
   private pendingPreemption: {
@@ -145,11 +147,12 @@ export class TaskOrchestrator {
   /**
    * 串行接收本地和远程的任务请求。
    * @param value 未归一化的协议载荷。
+   * @param origin 仅由本机受信任入口指定，禁止从消息读取。
    * @returns 准入处理完成的 Promise，不等待任务执行。
    */
-  submitTask(value: unknown): Promise<void> {
+  submitTask(value: unknown, origin: "remote" | "local" = "remote"): Promise<void> {
     this.taskIntakeChain = this.taskIntakeChain
-      .then(() => this.enqueue(value))
+      .then(() => this.enqueue(value, origin))
       .catch((error) => console.error("[TASK] Failed to process queued task", error));
     return this.taskIntakeChain;
   }
@@ -211,7 +214,7 @@ export class TaskOrchestrator {
       if (expiresAt <= now) this.admissionExpiries.delete(taskId);
     }
     if (this.queuedTaskIds.has(request.taskId) || this.admissionExpiries.has(request.taskId)) return true;
-    if ((request.mode || request.preemptRunning) && request.expiresAt > now) {
+    if ((request.scenario || request.mode || request.preemptRunning) && request.expiresAt > now) {
       this.admissionExpiries.set(request.taskId, request.expiresAt);
     }
     return false;
@@ -220,9 +223,10 @@ export class TaskOrchestrator {
   /**
    * 校验、去重并入队；显式抢占的准入、预留位置和发出取消信号之间没有异步间隙。
    * @param value 原始 v2 设备任务。
+   * @param origin 进程内调用者身份，不接受外部声明。
    * @returns 入队或拒绝处理完成的 Promise。
    */
-  async enqueue(value: unknown): Promise<void> {
+  async enqueue(value: unknown, origin: "remote" | "local" = "remote"): Promise<void> {
     let request: DeviceTaskRequest;
     try {
       request = parseDeviceTaskRequest(value);
@@ -230,6 +234,7 @@ export class TaskOrchestrator {
       console.warn("[TASK] Rejected malformed v2 payload", error);
       return;
     }
+    if (origin === "local") this.localRequests.add(request);
     if (request.deviceId !== this.opts.deviceId) {
       this.recordResult(request, this.now(), "REJECTED", "DEVICE_MISMATCH", "Task targets another device");
       return;
@@ -248,7 +253,8 @@ export class TaskOrchestrator {
       return;
     }
     let target: ActiveClientTaskState | null = null;
-    if (request.mode || request.preemptRunning) {
+    if (request.mode || request.preemptRunning || request.scenario ||
+        (origin === "remote" && this.registry.getScript(request.scriptId)?.source === "scenario")) {
       const check = this.validateTask(request);
       if (!check.ok) {
         this.recordResult(request, this.now(), check.status, check.code, check.message);
@@ -282,6 +288,14 @@ export class TaskOrchestrator {
     if (request.mode === "IMMEDIATE" && request.expiresAt <= enqueuedAt) {
       this.recordResult(request, enqueuedAt, "TIMEOUT", "TASK_EXPIRED", "Task expired before admission");
       return;
+    }
+    if (request.scenario && this.opts.claimScenarioTask) {
+      try {
+        if (!this.opts.claimScenarioTask(request)) return;
+      } catch {
+        this.recordResult(request, enqueuedAt, "REJECTED", "TASK_LEDGER_UNAVAILABLE", "Unable to guard against duplicate execution");
+        return;
+      }
     }
     this.queuedTaskIds.add(request.taskId);
     insertQueuedTask(this.taskQueue, { request, sequence: this.queueSequence++, enqueuedAt });
@@ -523,6 +537,14 @@ export class TaskOrchestrator {
    * @returns 可执行的脚本定义与时限，或拒绝原因。
    */
   private validateTask(request: DeviceTaskRequest): PreExecutionCheckResult {
+    const local = this.localRequests.has(request);
+    if (!local && (request.scenario || this.registry.getScript(request.scriptId)?.source === "scenario")) {
+      const active = this.scenarioPort.getActiveScript(request.scriptId);
+      if (!active?.binding || !matchesScenarioDispatch(active.definition, active.binding, request)) {
+        return { ok: false, status: "REJECTED", code: "SCENARIO_BINDING_MISMATCH",
+          message: "Remote scenario is not enabled or does not match the active bundle" };
+      }
+    }
     return validateTaskBeforeExecution({
       request,
       allowedScriptIds: this.allowedScriptIds,
@@ -549,6 +571,7 @@ export class TaskOrchestrator {
     const { definition, startedAt, timeoutMs } = check;
     if (definition.kind === "client") {
       await runClientTaskLifecycle({
+        sessionId: this.sessionId,
         request,
         enqueuedAt,
         startedAt,

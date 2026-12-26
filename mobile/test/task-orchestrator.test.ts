@@ -321,9 +321,11 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<v
   const scenarioId = "scenario.demo.workflow";
   const scriptDef = {
     scriptId: scenarioId, title: "Demo", kind: "client" as const, entryFile: "workflow.mjs",
+    control: { mode: "remote" as const },
     version: 1, defaultTimeoutMs: 30_000, maxTimeoutMs: 60_000,
   };
   const fakeScenarioLoaded: LoadedScenarioScript = {
+    binding: { bundleId: "demo-bundle", bundleVersion: "v0.2.0", artifactSha256: "d".repeat(64) },
     bundleId: "demo-bundle",
     bundleVersion: "v0.2.0",
     bundleDirectory: "/mem/bundles/demo-bundle/v0.2.0",
@@ -337,9 +339,11 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<v
     definition: scriptDef,
   };
 
+  let active = fakeScenarioLoaded;
+  let paused = false;
   let holdSecondClientTask = false;
   const scenarioPort: ScenarioExecutionPort = {
-    getActiveScript: (id) => (id === scenarioId ? fakeScenarioLoaded : undefined),
+    getActiveScript: (id) => (id === scenarioId ? active : undefined),
     executeClientTask: async (_id, ctx: ScenarioClientTaskContext) => {
       if (holdSecondClientTask) {
         await ctx.reportCheckpoint({ phase: "COMMITTING", sideEffectCommitted: true });
@@ -360,6 +364,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<v
     stateDirectory: "/mem/state",
     sharedStateDirectory: "/mem/shared",
     rawConfig: { featureFlag: "enabled" },
+    isExecutionPaused: () => paused,
     resultSink: outbox,
     autoJsRunner: runner.port,
     registry: makeRegistry([{ ...scriptDef, fileName: "workflow.mjs", source: "scenario" }]),
@@ -370,14 +375,38 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<v
     now: () => now,
   });
 
-  await orchestrator.submitTask(makeTaskPayload("task_scen_ok_1", { scriptId: scenarioId }));
+  const bound = (id: string) => ({
+    ...makeTaskPayload(id, { scriptId: scenarioId, priority: "LOW" }),
+    scenario: fakeScenarioLoaded.binding!, scriptVersion: 1,
+  });
+  await orchestrator.submitTask({ ...makeTaskPayload("task_unbound", { scriptId: scenarioId }), origin: "local" });
+  await orchestrator.submitTask({ ...bound("task_wrong_digest"), scenario: { ...active.binding, artifactSha256: "a".repeat(64) } });
+  await orchestrator.submitTask({ ...bound("task_wrong_version"), scriptVersion: 2 });
+  await orchestrator.submitTask({ ...bound("task_wrong_time"), timeoutMs: 15_000 });
+  active = { ...active, definition: { ...scriptDef, control: { mode: "local" } } };
+  await orchestrator.submitTask(bound("task_local_only"));
+  active = fakeScenarioLoaded;
+  paused = true;
+  await orchestrator.submitTask(bound("task_old_activation"));
+  assert.equal(orchestrator.queuedCount(), 1);
+  active = { ...active, binding: { ...active.binding!, bundleVersion: "v0.3.0" } };
+  paused = false;
+  orchestrator.processNextTask();
+  await waitUntil(() => results.length === 6);
+  assert.ok(results.every(result => result.code === "SCENARIO_BINDING_MISMATCH"));
+  assert.deepEqual(subScriptCalls, []);
+  active = fakeScenarioLoaded;
+  await orchestrator.submitTask(bound("task_scen_ok_1"));
   await waitUntil(() => orchestrator.isIdle());
   assert.deepEqual(subScriptCalls, ["steps/collect.js"]);
   assert.equal(results.find((r) => r.taskId === "task_scen_ok_1")?.status, "SUCCESS");
   assert.equal(runner.stats().restoreImeCalls, 1);
 
+  await orchestrator.submitTask(bound("task_scen_ok_1"));
+  assert.deepEqual(subScriptCalls, ["steps/collect.js"]);
+
   holdSecondClientTask = true;
-  await orchestrator.submitTask(makeTaskPayload("task_scen_hold", { scriptId: scenarioId }));
+  await orchestrator.submitTask(makeTaskPayload("task_scen_hold", { scriptId: scenarioId }), "local");
   await waitUntil(() => orchestrator.hasActiveClientTask());
   await orchestrator.submitTask(makeTaskPayload("task_queued_d1", { scriptId: "device.apps.list" }));
 
