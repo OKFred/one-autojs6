@@ -8,7 +8,7 @@ import {
   type DeviceTaskResult,
   type TaskStatus,
 } from "./protocol.js";
-import { deliverPersistedTaskResult } from "./task-result-delivery.js";
+import { deliverMqttFirst } from "./task-result-delivery.js";
 
 /** Outbox 条目默认最大保留时长（24 小时）。 */
 export const RESULT_OUTBOX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -52,6 +52,21 @@ export interface RecordTaskResultInput {
   code: string;
   message: string;
   data?: unknown;
+}
+
+/**
+ * 本地账本与远程发件箱统一在终态产生时计时，查询和重放不重算。
+ * @param input 调度器提供的任务终态。
+ * @param deviceId 当前客户端绑定的设备。
+ * @param finishedAt 执行结束时的 Unix 毫秒。
+ * @returns 与网关共享的 v2 终态。
+ */
+export function createTaskResult(input: RecordTaskResultInput, deviceId: string, finishedAt: number): DeviceTaskResult {
+  const { request: { taskId, scriptId, traceId }, startedAt, status, code, message, data } = input;
+  return {
+    protocolVersion: PROTOCOL_VERSION, taskId, deviceId, scriptId, traceId, status, code, message,
+    data: data ?? null, startedAt, finishedAt, durationMs: Math.max(0, finishedAt - startedAt),
+  };
 }
 
 /** 单次重放扫描的统计摘要。 */
@@ -223,6 +238,7 @@ export function createHttpTaskCallbackPoster(options: {
     }
     const response = await fetchFn(callbackUrl, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         "X-Device-Token": options.reportToken,
@@ -271,20 +287,7 @@ export class TaskResultOutboxDispatcher {
    */
   recordAndDispatch(input: RecordTaskResultInput): DeviceTaskResult {
     const finishedAt = this.now();
-    const result: DeviceTaskResult = {
-      protocolVersion: PROTOCOL_VERSION,
-      taskId: input.request.taskId,
-      deviceId: this.deviceId,
-      scriptId: input.request.scriptId,
-      status: input.status,
-      code: input.code,
-      message: input.message,
-      data: input.data ?? null,
-      startedAt: input.startedAt,
-      finishedAt,
-      durationMs: Math.max(0, finishedAt - input.startedAt),
-      traceId: input.request.traceId,
-    };
+    const result = createTaskResult(input, this.deviceId, finishedAt);
     const entry: TaskResultOutboxEntry = {
       result,
       callbackUrl: input.request.callbackUrl,
@@ -311,8 +314,7 @@ export class TaskResultOutboxDispatcher {
         (this.transport.isMqttReady ? this.transport.isMqttReady() : true);
       const publishMqtt = this.transport.publishMqtt;
       const postHttp = this.transport.postHttpCallback;
-      const delivered = await deliverPersistedTaskResult({
-        callbackRequired: Boolean(entry.callbackUrl),
+      const delivered = await deliverMqttFirst({
         mqtt:
           mqttReady && publishMqtt
             ? () => publishMqtt(entry.result)

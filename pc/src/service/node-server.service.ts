@@ -1,3 +1,12 @@
+import {
+  MobileProtocolError,
+  parseMobileTaskResult,
+  resolveMobileTaskSchedule,
+  type MobileTaskMode,
+  type MobileTaskPriority,
+  type MobileTaskResultPayload,
+  type MobileTaskSchedule,
+} from "@this-time-tech/rpa-mobile-protocol";
 import { MqttService } from "./mqtt.service.js";
 
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,100}$/;
@@ -11,7 +20,24 @@ const TERMINAL_STATUSES = new Set([
 ]);
 
 /** 手机任务调度优先级。 */
-export type TaskPriority = "LOW" | "NORMAL" | "HIGH";
+export type TaskPriority = MobileTaskPriority;
+
+/** 直发调度模式；由手机原子校验运行任务前置条件。 */
+export type TaskMode = MobileTaskMode;
+
+/** HTTP 与 MQTT 入口共用的调度参数错误。 */
+export class TaskScheduleError extends Error {
+  /**
+   * 创建一个可安全返回给客户端的调度错误。
+   * @param message 固定错误说明。
+   * @param status 参数错误或传输模式冲突。
+   */
+  constructor(message: string, readonly status: 400 | 409 = 400) {
+    super(message);
+  }
+}
+
+type TaskSchedule = MobileTaskSchedule;
 
 /** Node Server 标准响应信封。 */
 interface ApiEnvelope<T> {
@@ -114,8 +140,10 @@ export interface RemoteTask {
   clientId: string;
   scriptId: string | null;
   traceId: string | null;
-  priority: TaskPriority;
-  preemptRunning: boolean;
+  priority?: TaskPriority;
+  preemptRunning?: boolean;
+  mode?: TaskMode;
+  expectedRunningTaskId?: string;
   preemptedByTaskId: string | null;
   status: string;
   resultMessage: string | null;
@@ -136,20 +164,7 @@ interface TaskListResult {
   pageSize: number;
 }
 
-export interface DeviceTaskResultPayload {
-  protocolVersion: 2;
-  taskId: string;
-  deviceId: string;
-  scriptId: string;
-  status: "SUCCESS" | "FAILURE" | "TIMEOUT" | "REJECTED" | "CANCELLED";
-  code: string;
-  message: string;
-  data: unknown;
-  startedAt: number;
-  finishedAt: number;
-  durationMs: number;
-  traceId: string;
-}
+export type DeviceTaskResultPayload = MobileTaskResultPayload;
 
 /** 普通 JSON 对象类型守卫。 */
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -160,45 +175,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function parseTaskResult(
   value: unknown,
 ): DeviceTaskResultPayload | null {
-  if (!isRecord(value) || value.protocolVersion !== 2) return null;
-  const stringKeys = [
-    "taskId",
-    "deviceId",
-    "scriptId",
-    "status",
-    "code",
-    "message",
-    "traceId",
-  ] as const;
-  if (stringKeys.some((key) => typeof value[key] !== "string")) return null;
-  if (!TERMINAL_STATUSES.has(value.status as string)) return null;
-  const numberKeys = ["startedAt", "finishedAt", "durationMs"] as const;
-  if (
-    numberKeys.some(
-      (key) => typeof value[key] !== "number" || !Number.isFinite(value[key]),
-    )
-  ) {
+  try {
+    return parseMobileTaskResult(value);
+  } catch {
     return null;
   }
-  return {
-    protocolVersion: 2,
-    taskId: value.taskId as string,
-    deviceId: value.deviceId as string,
-    scriptId: value.scriptId as string,
-    status: value.status as DeviceTaskResultPayload["status"],
-    code: value.code as string,
-    message: value.message as string,
-    data: value.data ?? null,
-    startedAt: value.startedAt as number,
-    finishedAt: value.finishedAt as number,
-    durationMs: value.durationMs as number,
-    traceId: value.traceId as string,
-  };
 }
 
-/** 校验结果是否精确属于本地已知任务与 Topic。 */
+/**
+ * 校验结果是否精确属于本地已知任务与 Topic。
+ * @param task 本地任务关联字段。
+ * @param topicDeviceId 来源主题内的设备标识。
+ * @param result 解析后的设备终态。
+ * @returns 仅匹配尚未终结的任务时为真。
+ */
 export function isMatchingTaskResult(
-  task: RemoteTask,
+  task: Pick<RemoteTask, "status" | "clientId" | "taskId" | "scriptId" | "traceId">,
   topicDeviceId: string,
   result: DeviceTaskResultPayload,
 ): boolean {
@@ -212,21 +204,63 @@ export function isMatchingTaskResult(
   );
 }
 
-/** 返回脚本未显式指定时的默认优先级。 */
-function defaultPriority(scriptId: TrustedScriptId): TaskPriority {
-  return scriptId === "device.network.switch" ? "HIGH" : "NORMAL";
+/**
+ * 先判定协议分支，再填旧协议默认值，避免给新模式隐式注入抢占字段。
+ * @param scriptId 旧协议用于推导默认优先级的脚本标识。
+ * @param input 未经信任的顶层调度字段。
+ * @returns 仅含所选协议字段的调度对象。
+ */
+export function resolveTaskSchedule(
+  scriptId: string,
+  input: {
+    mode?: unknown;
+    expectedRunningTaskId?: unknown;
+    priority?: unknown;
+    preemptRunning?: unknown;
+  },
+): TaskSchedule {
+  try {
+    return resolveMobileTaskSchedule(scriptId, input);
+  } catch (error) {
+    if (error instanceof MobileProtocolError) {
+      throw new TaskScheduleError(error.message, 400);
+    }
+    throw error;
+  }
 }
 
-/** 校验运行时优先级输入。 */
-function normalizePriority(
-  value: TaskPriority | undefined,
-  scriptId: TrustedScriptId,
-): TaskPriority {
-  if (value === undefined) return defaultPriority(scriptId);
-  if (value !== "LOW" && value !== "NORMAL" && value !== "HIGH") {
-    throw new Error("priority must be LOW, NORMAL, or HIGH");
+/**
+ * 为异步 HTTP 网关和独立 CLI 生成相同的 v2 直发报文。
+ * @param deviceId 明确的单设备标识，禁止通配符。
+ * @param scriptId 已注册脚本标识。
+ * @param params 脚本结构化参数。
+ * @param timeoutMs 任务超时时间（毫秒）。
+ * @param schedule 已校验的顶层调度字段。
+ * @returns 带唯一关联标识及绝对失效时间的 MQTT 载荷。
+ */
+export function createDirectTask(
+  deviceId: string,
+  scriptId: string,
+  params: Record<string, unknown>,
+  timeoutMs: number,
+  schedule: TaskSchedule,
+) {
+  if (!DEVICE_ID_PATTERN.test(deviceId) || !isValidTrustedScriptId(scriptId)) {
+    throw new Error("Invalid device or trusted script identifier");
   }
-  return value;
+  const createdAt = Date.now();
+  return {
+    protocolVersion: 2 as const,
+    taskId: crypto.randomUUID(),
+    traceId: crypto.randomUUID(),
+    deviceId,
+    scriptId,
+    params,
+    timeoutMs,
+    createdAt,
+    expiresAt: createdAt + timeoutMs,
+    ...schedule,
+  };
 }
 
 /** PC 到 Node Server / 外部 MQTT 的设备任务网关。 */
@@ -364,6 +398,8 @@ export class NodeServerService {
    * @param clientId 可选目标设备标识。
    * @param requestedPriority 可选调度优先级。
    * @param preemptRunning 是否显式抢占同级或更低优先级运行中任务。
+   * @param mode 仅 MQTT 直发支持的新调度模式。
+   * @param expectedRunningTaskId 设备应匹配的运行任务 ID 或 idle。
    * @returns 异步受理的任务信息。
    */
   public async dispatch(
@@ -372,7 +408,9 @@ export class NodeServerService {
     timeoutSeconds: number,
     clientId?: string,
     requestedPriority?: TaskPriority,
-    preemptRunning = false,
+    preemptRunning?: boolean,
+    mode?: TaskMode,
+    expectedRunningTaskId?: string,
   ): Promise<DispatchedTask> {
     if (!isValidTrustedScriptId(scriptId)) {
       throw new Error("A valid trusted scriptId is required");
@@ -386,11 +424,20 @@ export class NodeServerService {
     ) {
       throw new Error("device.screen.lock accepts only an empty params object");
     }
-    const targetClientId = this.resolveTargetClientId(clientId);
-    const priority = normalizePriority(requestedPriority, scriptId);
-    if (typeof preemptRunning !== "boolean") {
-      throw new Error("preemptRunning must be a boolean");
+    const schedule = resolveTaskSchedule(scriptId, {
+      priority: requestedPriority,
+      preemptRunning,
+      mode,
+      expectedRunningTaskId,
+    });
+    const baseUrl = String(process.env.NODE_SERVER_BASE_URL || "").trim();
+    if (baseUrl && "mode" in schedule) {
+      throw new TaskScheduleError(
+        "mode requires direct MQTT; Node Server is configured. Use the explicit direct-mqtt CLI.",
+        409,
+      );
     }
+    const targetClientId = this.resolveTargetClientId(clientId);
     let normalizedTimeout = Number.isFinite(timeoutSeconds)
       ? Math.min(900, Math.max(1, Math.trunc(timeoutSeconds)))
       : 120;
@@ -415,15 +462,13 @@ export class NodeServerService {
         Math.max(normalizedTimeout, Math.ceil(detectionTimeoutMs / 1_000) + 20),
       );
     }
-    const baseUrl = String(process.env.NODE_SERVER_BASE_URL || "").trim();
     if (baseUrl) {
       return this.request<DispatchedTask>("/admin/mobile/async-task/dispatch", {
         clientId: targetClientId,
         scriptId,
         params,
         timeoutMs: normalizedTimeout * 1000,
-        priority,
-        preemptRunning,
+        ...schedule,
         remark: "Dispatched by one-autojs6 PC compatibility API",
       });
     }
@@ -434,23 +479,22 @@ export class NodeServerService {
       );
     }
 
-    const taskId = crypto.randomUUID();
-    const traceId = crypto.randomUUID();
-    const now = Date.now();
-    const expiresAtUtc = now + normalizedTimeout * 1000;
+    const payload = createDirectTask(
+      targetClientId, scriptId, params, normalizedTimeout * 1000, schedule,
+    );
+    const { taskId, traceId, createdAt, expiresAt: expiresAtUtc } = payload;
     const taskRecord: RemoteTask = {
       taskId,
       clientId: targetClientId,
       scriptId,
       traceId,
-      priority,
-      preemptRunning,
+      ...schedule,
       preemptedByTaskId: null,
       status: "EXECUTING",
       resultMessage: null,
       resultCode: null,
       resultDataJson: null,
-      createTimeUtc: now,
+      createTimeUtc: createdAt,
       expiresAtUtc,
       finishedAtUtc: null,
     };
@@ -458,19 +502,7 @@ export class NodeServerService {
     try {
       await mqttService.publishExternal(
         `autojs6/v2/devices/${targetClientId}/tasks`,
-        {
-          protocolVersion: 2,
-          taskId,
-          deviceId: targetClientId,
-          scriptId,
-          params,
-          timeoutMs: normalizedTimeout * 1000,
-          createdAt: now,
-          expiresAt: expiresAtUtc,
-          traceId,
-          priority,
-          preemptRunning,
-        },
+        payload,
       );
     } catch (error) {
       taskRecord.status = "FAILURE";

@@ -1,16 +1,21 @@
-/** Deliver one persisted terminal result through its authoritative channel. */
-export async function deliverPersistedTaskResult(options: {
-  callbackRequired: boolean;
+/**
+ * Try an acknowledged MQTT delivery before starting an authenticated HTTP fallback.
+ * @param options Available senders for the same immutable message.
+ * @returns False if neither channel is available; rejects if delivery fails.
+ */
+export async function deliverMqttFirst(options: {
   mqtt?: () => Promise<void>;
   http?: () => Promise<void>;
 }): Promise<boolean> {
-  if (options.callbackRequired) {
-    if (options.mqtt) void options.mqtt().catch(() => undefined);
-    if (!options.http) throw new Error("Authenticated HTTP callback is unavailable");
-    await options.http();
-    return true;
+  if (options.mqtt) {
+    try {
+      await options.mqtt();
+      return true;
+    } catch (error) {
+      if (!options.http) throw error;
+    }
   }
-  if (!options.mqtt) return false;
-  await options.mqtt();
+  if (!options.http) return false;
+  await options.http();
   return true;
 }

@@ -3,12 +3,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import mqtt from "mqtt";
+import { LocalTaskBridge } from "./local-task-bridge.js";
 
 import { AdbKeyboardManager } from "./adb-keyboard.js";
 import { AutoJsRunner, createSuRootCommandPort } from "./autojs-runner.js";
 import { loadConfig, resolveReportChannels } from "./config.js";
 import { DeploymentManager } from "./deployment-manager.js";
 import { collectDeviceInfo } from "./device-info.js";
+import { createGateVisitor } from "./gate-visitor.js";
 import {
   buildDeviceManagementTopics,
   buildPresencePayload,
@@ -64,6 +66,12 @@ if (!mqttUsername || !mqttHost) {
 }
 
 const { config, rawConfig, configPath } = loadConfig();
+const gateVisitor = createGateVisitor(
+  process.env.AUTOJS6_GATE_VISITOR_PORT,
+  process.env.AUTOJS6_REPORT_URL,
+  config.report.httpBaseUrl,
+  process.env.AUTOJS6_GATE_VISITOR_CA_FILE,
+);
 const deviceId = config.deviceId || mqttUsername;
 if (!/^[A-Za-z0-9._:-]{1,100}$/.test(deviceId)) {
   throw new Error("deviceId may only contain letters, numbers, dot, underscore, colon and hyphen");
@@ -159,7 +167,9 @@ const reporter = new ManagementReporter({
   topics,
   usesMqttReporting,
   usesHttpReporting,
+  taskStateMqttConsumer: config.report.taskStateMqttConsumer,
   httpBaseUrl: config.report.httpBaseUrl,
+  fetchImpl: gateVisitor?.fetch,
   reportToken,
   requestTimeoutMs: config.report.requestTimeoutMs,
   eventsConfig: config.events,
@@ -170,13 +180,16 @@ const reporter = new ManagementReporter({
 });
 
 const rootCommandPort = createSuRootCommandPort();
+let reportingStarted = false;
 const networkRoutingManager = new NetworkRoutingManager(sharedStateDirectory, {
   readRoot: rootCommandPort.readRoot,
   runRoot: rootCommandPort.runRoot,
   reconnectManagement: () => forceReconnectMqtt(mqttClient),
   probe: curlProbe,
   now: () => Date.now(),
-  reportStatus: (status) => reporter.publishNetworkRoutingStatus(status),
+  reportStatus: (status) => {
+    if (reportingStarted) reporter.publishNetworkRoutingStatus(status);
+  },
 });
 const networkChangeMonitor = new AndroidNetworkChangeMonitor(
   () => networkRoutingManager.checkDrift("NETWORK_CHANGE"),
@@ -211,6 +224,7 @@ const outboxDispatcher = new TaskResultOutboxDispatcher({
     publishMqtt: (result) => reporter.publishMqttWithAck(topics.results, result, false),
     postHttpCallback: createHttpTaskCallbackPoster({
       trustedHttpBaseUrl: config.report.httpBaseUrl,
+      fetchImpl: gateVisitor?.fetch,
       reportToken,
       requestTimeoutMs: config.report.requestTimeoutMs,
     }),
@@ -236,6 +250,10 @@ observerRunner = new DeviceEventObserverRunner({
 });
 
 let remoteSessionPeer: RemoteSessionPeer | null = null;
+const localBridge = new LocalTaskBridge(
+  path.join(process.env.HOME || mobileRoot, ".one-autojs6-private"),
+  deviceId, rawConfig, config.security.allowedScriptIds, outboxDispatcher,
+);
 const taskOrchestrator = new TaskOrchestrator({
   deviceId,
   allowedScriptIds: config.security.allowedScriptIds,
@@ -245,7 +263,9 @@ const taskOrchestrator = new TaskOrchestrator({
   stateDirectory,
   sharedStateDirectory,
   rawConfig,
-  resultSink: outboxDispatcher,
+  resultSink: localBridge,
+  scenarioPort: localBridge,
+  isExclusiveTask: id => localBridge.isExclusive(id),
   autoJsRunner,
   onStateSnapshot: (snapshot) => reporter.publishTaskStateSnapshot(snapshot),
   networkRouting: networkRoutingManager,
@@ -265,6 +285,7 @@ const opsSessionManager = new DeviceOpsSessionManager({
   deviceId,
   reportToken: reportToken || "",
   allowedWsOrigins: config.ops.allowedWsOrigins,
+  gateVisitor,
   executor: opsExecutor,
   isDeploymentBlocked: () => taskOrchestrator.isDeploymentBlocked(),
   isRemoteControlBlocked: () =>
@@ -297,6 +318,7 @@ remoteSessionPeer = config.remoteControl.enabled
 
 const deploymentManager = new DeploymentManager({
   deviceId,
+  fetchArtifact: gateVisitor?.fetch,
   rootDirectory: deploymentRootDirectory,
   hooks: {
     blockTaskIntake: (deploymentId) => {
@@ -314,6 +336,7 @@ const deploymentManager = new DeploymentManager({
 });
 
 let mqttConnectionHandled = false;
+let heartbeatTimer: NodeJS.Timeout | null = null;
 let deploymentIntakeChain = Promise.resolve();
 let remoteSessionIntakeChain = Promise.resolve();
 
@@ -340,9 +363,13 @@ function handleMqttConnect(): void {
       .reportDeploymentReady()
       .catch((readyError) => console.error("[DEPLOYMENT] Health report failed", readyError));
   });
-  reporter.publishOnlinePresence();
-  networkRoutingManager.reportCurrentStatus();
-  reporter.publishStaticDeviceInfo();
+  if (reportingStarted) {
+    reporter.publishOnlinePresence();
+    networkRoutingManager.reportCurrentStatus();
+    reporter.publishStaticDeviceInfo();
+  } else {
+    startDeviceReporting();
+  }
   void outboxDispatcher.replay();
 }
 
@@ -389,7 +416,7 @@ mqttClient.on("message", (topic, payload, packet) => {
         .catch((error) => console.error("[REMOTE] Failed to process remote-session invitation", error));
       return;
     }
-    void taskOrchestrator.submitTask(value);
+    if (!packet.retain && localBridge.permitsRemote(value)) void taskOrchestrator.submitTask(value);
   } catch (error) {
     console.warn("[MQTT] Ignored non-JSON management payload", error);
   }
@@ -397,16 +424,14 @@ mqttClient.on("message", (topic, payload, packet) => {
 
 mqttClient.on("error", (error) => console.error("[MQTT] Connection error", error));
 
-let observersStarted = false;
-let heartbeatTimer: NodeJS.Timeout | null = null;
-
+/** Start once on the first broker connection or after the startup grace period. */
 function startDeviceReporting(): void {
-  if (!observersStarted) {
-    observersStarted = true;
-    void observerRunner
-      ?.apply()
-      .catch((error) => console.error("[EVENT] Failed to start configured observers", error));
-  }
+  if (reportingStarted) return;
+  reportingStarted = true;
+  void observerRunner
+    ?.apply()
+    .catch((error) => console.error("[EVENT] Failed to start configured observers", error));
+  networkRoutingManager.reportCurrentStatus();
   reporter.publishOnlinePresence();
   reporter.publishStaticDeviceInfo();
   if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -426,8 +451,10 @@ process.once("exit", () => {
   phoneHealthReporter.stop();
 });
 
+await localBridge.listen(taskOrchestrator);
 mqttClient.connect();
-startDeviceReporting();
+// A normal TLS handshake is not a delivery failure. Still report if MQTT stays offline.
+setTimeout(startDeviceReporting, 5000).unref();
 
 console.log(`[CLIENT] AutoJS6 device client ${clientVersion} started`);
 console.log(`[CLIENT] deviceId=configured broker=${redactBrokerUrl(brokerUrl)}`);

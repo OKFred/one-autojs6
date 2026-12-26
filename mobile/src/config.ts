@@ -5,7 +5,7 @@ import {
   parseScenarioBundleReference,
   type ScenarioBundleReference,
 } from "@this-time-tech/rpa-mobile-protocol";
-import { isRecord } from "./protocol.js";
+import { isRecord, type DeviceEventPayload } from "./protocol.js";
 import {
   DEFAULT_LOCAL_SCRCPY_URL,
   parseLocalScrcpyUrl,
@@ -61,6 +61,7 @@ export interface Autojs6Config {
   };
   report: {
     transport: "mqtt" | "http" | "both";
+    taskStateMqttConsumer?: boolean;
     httpBaseUrl?: string;
     requestTimeoutMs: number;
     heartbeatSeconds: number;
@@ -80,11 +81,11 @@ export interface Autojs6Config {
   phoneHealthTelemetry: PhoneHealthTelemetryConfig;
   inputMethod: InputMethodConfig;
   scenarioBundles: ScenarioBundleReference[];
-  events: Record<
-    "battery" | "network" | "sms" | "notification",
-    EventObserverConfig
-  >;
+  events: Record<DeviceEventPayload["type"], EventObserverConfig>;
 }
+
+/** 暂停短信采集，保留旧配置但不允许旧配置在升级后重新启用。 */
+const SMS_OBSERVER_PAUSED = true;
 
 const DEFAULT_EVENT: EventObserverConfig = {
   enabled: false,
@@ -156,13 +157,13 @@ export const DEFAULT_CONFIG: Autojs6Config = {
   events: {
     battery: { ...DEFAULT_EVENT, enabled: true },
     network: { ...DEFAULT_EVENT, enabled: true },
-    sms: { ...DEFAULT_EVENT, enabled: true },
+    sms: { ...DEFAULT_EVENT, enabled: false },
     notification: { ...DEFAULT_EVENT, enabled: true },
   },
 };
 
 /**
- * 解析设备上报通道；supervisor 注入的管理 URL 不受环境模板关闭。
+ * 解析可用通道；管理 URL 仅提供兜底能力，不要求并行上报。
  *
  * @param transport 环境模板声明的上报模式。
  * @param managementReportUrl supervisor 注入的设备级 HTTPS 上报地址。
@@ -408,6 +409,7 @@ export function loadConfig(): {
             : DEFAULT_CONFIG.mqtt.sessionExpirySeconds,
       },
       report: {
+        taskStateMqttConsumer: report.taskStateMqttConsumer === true,
         transport:
           report.transport === "http" || report.transport === "both"
             ? report.transport
@@ -542,7 +544,9 @@ export function loadConfig(): {
           events.network,
           DEFAULT_CONFIG.events.network,
         ),
-        sms: mergeEventConfig(events.sms, DEFAULT_CONFIG.events.sms),
+        sms: SMS_OBSERVER_PAUSED
+          ? DEFAULT_CONFIG.events.sms
+          : mergeEventConfig(events.sms, DEFAULT_CONFIG.events.sms),
         notification: mergeEventConfig(
           events.notification,
           DEFAULT_CONFIG.events.notification,

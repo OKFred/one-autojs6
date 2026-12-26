@@ -159,6 +159,20 @@ try {
     /sensitive key/,
   );
 
+  for (const protectedKey of ["AUTOJS6_GATE_VISITOR_PORT", "AUTOJS6_GATE_VISITOR_CA_FILE"]) {
+    assert.throws(
+      () =>
+        parseDeviceDeploymentCommand({
+          ...command(artifact),
+          environment: {
+            ...command(artifact).environment,
+            requiredSecretKeys: [protectedKey],
+          },
+        }),
+      /management credentials/,
+    );
+  }
+
   const missingSecretEvents: Array<{ phase: string; code: string }> = [];
   const missingSecretRoot = path.join(temporaryRoot, "missing-secret-runtime");
   const missingSecretManager = new DeploymentManager({

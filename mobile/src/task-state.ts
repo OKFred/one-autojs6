@@ -16,6 +16,7 @@ export interface DeviceTaskStateItem {
   taskId: string;
   scriptId: string;
   priority: DeviceTaskRequest["priority"];
+  mode?: DeviceTaskRequest["mode"];
   createdAt: number;
   startedAt: number | null;
   position: number | null;
@@ -111,7 +112,11 @@ export function parseTaskControlCommand(
   };
 }
 
-/** Build the privacy-safe retained snapshot shown by the task control UI. */
+/**
+ * Build the privacy-safe retained snapshot shown by the task control UI.
+ * @param options Session, active task and ordered waiting tasks.
+ * @returns A snapshot without parameters or admission preconditions.
+ */
 export function buildTaskStateSnapshot(options: {
   deviceId: string;
   sessionId: string;
@@ -123,6 +128,7 @@ export function buildTaskStateSnapshot(options: {
     enqueuedAt: number;
     startedAt: number;
     launched: boolean;
+    cancellable?: boolean;
   } | null;
   starting: {
     request: DeviceTaskRequest;
@@ -144,17 +150,19 @@ export function buildTaskStateSnapshot(options: {
           taskId: current.request.taskId,
           scriptId: current.request.scriptId,
           priority: current.request.priority,
+          ...(current.request.mode ? { mode: current.request.mode } : {}),
           createdAt: current.enqueuedAt,
           startedAt: current.startedAt,
           position: null,
           phase: options.active?.launched ? "RUNNING" : "STARTING",
-          cancellable: options.active?.launched === true,
+          cancellable: options.active?.launched === true && options.active.cancellable !== false,
         }
       : null,
     queued: options.queue.map(({ request, enqueuedAt }, index) => ({
       taskId: request.taskId,
       scriptId: request.scriptId,
       priority: request.priority,
+      ...(request.mode ? { mode: request.mode } : {}),
       createdAt: enqueuedAt,
       startedAt: null,
       position: index + 1,

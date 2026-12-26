@@ -6,6 +6,7 @@
   },
   "report": {
     "transport": "mqtt",
+    "taskStateMqttConsumer": false,
     "httpBaseUrl": "https://example.com/api/v1/admin/mobile/device",
     "requestTimeoutMs": 15000,
     "heartbeatSeconds": 60
@@ -66,7 +67,7 @@
   "events": {
     "battery": { "enabled": true, "debounceMs": 1000 },
     "network": { "enabled": true, "debounceMs": 1000 },
-    "sms": { "enabled": true, "debounceMs": 1000 },
+    "sms": { "enabled": false, "debounceMs": 1000 },
     "notification": {
       "enabled": true,
       "debounceMs": 1000,

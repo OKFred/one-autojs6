@@ -13,6 +13,7 @@ import type { PendingActivation } from "./deployment-manager.js";
 import type { DeviceDeploymentEvent } from "./deployment-protocol.js";
 import type { NetworkRoutingStatus } from "./network-routing.js";
 import {
+  DEVICE_EVENT_TYPES,
   PROTOCOL_VERSION,
   isRecord,
   type DeviceEventPayload,
@@ -22,6 +23,7 @@ import {
 import type { DeploymentRuntimeInfo } from "./release-manifest.js";
 import { createHttpReportError } from "./report-error.js";
 import { buildObserverScript } from "./scripts/index.js";
+import { deliverMqttFirst } from "./task-result-delivery.js";
 import type { DeviceTaskStateSnapshot } from "./task-state.js";
 
 /** 设备管理面 Topic 集合。 */
@@ -78,7 +80,10 @@ export interface ManagementReporterOptions {
   topics: DeviceManagementTopics;
   usesMqttReporting: boolean;
   usesHttpReporting: boolean;
+  taskStateMqttConsumer?: boolean;
+  mqttAckTimeoutMs?: number;
   httpBaseUrl?: string;
+  fetchImpl?: typeof fetch;
   reportToken?: string;
   requestTimeoutMs: number;
   eventsConfig: Autojs6Config["events"];
@@ -94,28 +99,69 @@ export interface ManagementReporterOptions {
 export class ManagementReporter {
   private readonly opts: ManagementReporterOptions;
   private readonly lastPublishedEvents = new Map<string, { key: string; timestamp: number }>();
+  private readonly inFlight = new Set<() => void>();
+  private readonly noSubscribers = new Set<number>();
+  private lastIdleSync?: { sessionId: string; timestamp: number };
 
   constructor(options: ManagementReporterOptions) {
     this.opts = options;
+    const client = options.mqttClient;
+    client.on("close", () => {
+      this.noSubscribers.clear();
+      for (const abort of this.inFlight) abort();
+    });
+    // MQTT.js treats "no matching subscribers" as success and returns the
+    // original PUBLISH in its callback. Capture the broker response first.
+    client.on("packetreceive", (packet) => {
+      if ((packet.cmd === "puback" || packet.cmd === "pubrec") && packet.reasonCode === 16 && packet.messageId)
+        this.noSubscribers.add(packet.messageId);
+    });
+    client.on("packetsend", (packet) => {
+      if (packet.cmd === "publish" && packet.messageId && !packet.dup)
+        this.noSubscribers.delete(packet.messageId);
+    });
   }
 
-  /** 通过 MQTT 发布载荷并等待 Broker PUBACK。 */
+  /**
+   * Publish with a bounded acknowledgement deadline, including in-flight disconnects.
+   * @param topic Device-specific topic.
+   * @param payload Serializable report.
+   * @param retain Whether late subscribers should receive the latest state.
+   * @param qos Requested delivery level, promoted to at least QoS 1.
+   * @param requireSubscriber Treat a broker's explicit no-match as a failed delivery.
+   * @returns Resolves only after broker acknowledgement.
+   */
   publishMqttWithAck(
     topic: string,
     payload: unknown,
     retain: boolean,
     qos: 0 | 1 | 2 = this.opts.mqttQos,
+    requireSubscriber = !retain,
   ): Promise<void> {
     if (!this.opts.mqttClient.connected) {
       return Promise.reject(new Error("MQTT client is disconnected"));
     }
-    return new Promise((resolve, reject) => {
-      this.opts.mqttClient.publish(
-        topic,
-        JSON.stringify(payload),
-        { qos, retain },
-        (error) => (error ? reject(error) : resolve()),
-      );
+    return new Promise<void>((resolve, reject) => {
+      const finish = (reason?: string) => {
+        if (!this.inFlight.delete(abort)) return;
+        clearTimeout(timer);
+        if (reason) reject(new Error(reason));
+        else resolve();
+      };
+      const abort = () => finish("MQTT_DISCONNECTED");
+      const timer = setTimeout(() => finish("MQTT_ACK_TIMEOUT"), this.opts.mqttAckTimeoutMs ?? 5000);
+      this.inFlight.add(abort);
+      try {
+        this.opts.mqttClient.publish(topic, JSON.stringify(payload), { qos: qos || 1, retain },
+          (error, packet) => {
+            const unmatched = !!packet?.messageId && this.noSubscribers.delete(packet.messageId);
+            if (error) return finish("MQTT_PUBLISH_FAILED");
+            if (unmatched && requireSubscriber) return finish("MQTT_NO_SUBSCRIBERS");
+            finish();
+          });
+      } catch {
+        finish("MQTT_PUBLISH_FAILED");
+      }
     });
   }
 
@@ -131,9 +177,13 @@ export class ManagementReporter {
       | (NetworkRoutingStatus & { protocolVersion: 1; deviceId: string }),
   ): Promise<void> {
     const { usesHttpReporting, httpBaseUrl, reportToken, requestTimeoutMs } = this.opts;
-    if (!usesHttpReporting || !httpBaseUrl || !reportToken) return;
-    const response = await fetch(`${httpBaseUrl}/report/${kind}`, {
+    if (!usesHttpReporting || !httpBaseUrl || !reportToken)
+      throw new Error("HTTP_REPORT_UNAVAILABLE");
+    if (new URL(httpBaseUrl).protocol !== "https:") throw new Error("HTTPS_REQUIRED");
+    const post = this.opts.fetchImpl ?? fetch;
+    const response = await post(`${httpBaseUrl}/report/${kind}`, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json", "X-Device-Token": reportToken },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(requestTimeoutMs),
@@ -144,6 +194,34 @@ export class ManagementReporter {
     }
   }
 
+  /**
+   * Use MQTT first; reuse the original event ID, timestamp and data on fallback.
+   * @param kind HTTP report type and safe diagnostic label.
+   * @param topic Device MQTT topic.
+   * @param payload Immutable report body.
+   * @param retain Whether the topic stores the latest snapshot.
+   * @returns Resolves on the first successful channel.
+   */
+  private async deliverReport(
+    kind: Parameters<ManagementReporter["postReport"]>[0],
+    topic: string,
+    payload: Parameters<ManagementReporter["postReport"]>[1],
+    retain: boolean,
+  ): Promise<void> {
+    const { usesMqttReporting, usesHttpReporting } = this.opts;
+    const sent = await deliverMqttFirst({
+      mqtt: usesMqttReporting
+        // Retention covers late readers, but does not refresh an HTTP-only live view.
+        ? () => this.publishMqttWithAck(topic, payload, retain, this.opts.mqttQos, !retain || usesHttpReporting)
+        : undefined,
+      http: usesHttpReporting ? () => {
+        if (usesMqttReporting) console.warn(`[REPORT] HTTPS fallback: ${kind}`);
+        return this.postReport(kind, payload);
+      } : undefined,
+    });
+    if (!sent) throw new Error("NO_REPORT_CHANNEL");
+  }
+
   /** 发送常规设备上报（presence / info / event）。 */
   publishReport(
     kind: "presence" | "info" | "event",
@@ -151,17 +229,9 @@ export class ManagementReporter {
     payload: DevicePresencePayload | DeviceInfoPayload | DeviceEventPayload,
     retain = false,
   ): void {
-    if (this.opts.usesMqttReporting && this.opts.mqttClient.connected) {
-      this.opts.mqttClient.publish(topic, JSON.stringify(payload), {
-        qos: this.opts.mqttQos,
-        retain,
-      });
-    }
-    if (this.opts.usesHttpReporting) {
-      void this.postReport(kind, payload).catch((error) =>
-        console.warn(`[REPORT] ${kind} HTTP upload failed`, error),
-      );
-    }
+    void this.deliverReport(kind, topic, payload, retain).catch(() =>
+      console.warn(`[REPORT] Delivery failed: ${kind}`),
+    );
   }
 
   /** 上报 ONLINE 心跳状态。 */
@@ -181,52 +251,57 @@ export class ManagementReporter {
       .catch((error) => console.error("[DEVICE_INFO] Static collection failed safely", error));
   }
 
-  /** 上报隐私安全的 `task-state` retained 快照并同步 HTTPS 通道。 */
+  /**
+   * Keep HTTP-only queue consumers fresh without mirroring every idle heartbeat.
+   * @param snapshot Privacy-safe, ordered queue state.
+   * @returns Nothing; delivery never blocks the task executor.
+   */
   publishTaskStateSnapshot(snapshot: DeviceTaskStateSnapshot): void {
-    if (this.opts.mqttClient.connected) {
-      this.opts.mqttClient.publish(this.opts.topics.taskState, JSON.stringify(snapshot), {
-        qos: 1,
-        retain: true,
-      });
+    const { topics, usesMqttReporting, usesHttpReporting, taskStateMqttConsumer } = this.opts;
+    if (taskStateMqttConsumer || !usesHttpReporting || !usesMqttReporting) {
+      void this.deliverReport("task-state", topics.taskState, snapshot, true)
+        .catch(() => console.warn("[TASK] State delivery failed"));
+      return;
     }
-    void this.postReport("task-state", snapshot).catch((error) =>
-      console.warn("[TASK] HTTPS task state upload failed", error),
-    );
+    // The legacy queue API expires after 60 s and does not consume this topic.
+    void this.publishMqttWithAck(topics.taskState, snapshot, true, 1)
+      .catch(() => console.warn("[TASK] MQTT state unavailable"));
+    const idle = !snapshot.running && snapshot.queued.length === 0;
+    const previous = this.lastIdleSync;
+    if (idle && previous?.sessionId === snapshot.sessionId &&
+        snapshot.timestamp >= previous.timestamp && snapshot.timestamp - previous.timestamp < 30_000) return;
+    const marker = idle ? { sessionId: snapshot.sessionId, timestamp: snapshot.timestamp } : undefined;
+    this.lastIdleSync = marker;
+    void this.postReport("task-state", snapshot).catch(() => {
+      if (this.lastIdleSync === marker) this.lastIdleSync = undefined;
+      console.warn("[TASK] HTTPS queue sync failed");
+    });
   }
 
   /** 上报网络分流运行状态。 */
   publishNetworkRoutingStatus(status: NetworkRoutingStatus): void {
     const payload = { protocolVersion: 1 as const, deviceId: this.opts.deviceId, ...status };
-    if (this.opts.mqttClient.connected) {
-      this.opts.mqttClient.publish(
-        this.opts.topics.networkRoutingStatus,
-        JSON.stringify(payload),
-        { qos: this.opts.mqttQos, retain: true },
-      );
-    }
-    void this.postReport("network-routing", payload).catch((error) =>
-      console.warn("[NETWORK_ROUTING] HTTPS status upload failed", error),
-    );
+    void this.deliverReport("network-routing", this.opts.topics.networkRoutingStatus, payload, true)
+      .catch(() => console.warn("[NETWORK_ROUTING] Status delivery failed"));
   }
 
   /** 对本地观察脚本输出的事件防抖后发布。 */
   publishObserverEvent(value: unknown): void {
     if (!isRecord(value) || typeof value.type !== "string") return;
-    const allowedTypes = ["battery", "network", "sms", "notification"] as const;
-    if (!allowedTypes.some((type) => type === value.type)) return;
+    const type = DEVICE_EVENT_TYPES.find((candidate) => candidate === value.type);
+    if (!type || !this.opts.eventsConfig[type].enabled) return;
     const timestamp = typeof value.timestamp === "number" ? value.timestamp : Date.now();
     const data = isRecord(value.data) ? value.data : {};
-    const debounceMs =
-      this.opts.eventsConfig[value.type as keyof Autojs6Config["events"]]?.debounceMs ?? 1000;
+    const debounceMs = this.opts.eventsConfig[type].debounceMs;
     const key = JSON.stringify(data);
-    const previous = this.lastPublishedEvents.get(value.type);
+    const previous = this.lastPublishedEvents.get(type);
     if (previous && previous.key === key && Date.now() - previous.timestamp < debounceMs) return;
-    this.lastPublishedEvents.set(value.type, { key, timestamp: Date.now() });
+    this.lastPublishedEvents.set(type, { key, timestamp: Date.now() });
     this.publishReport("event", this.opts.topics.events, {
       protocolVersion: PROTOCOL_VERSION,
       eventId: crypto.randomUUID(),
       deviceId: this.opts.deviceId,
-      type: value.type as DeviceEventPayload["type"],
+      type,
       timestamp,
       data,
     });
@@ -234,24 +309,7 @@ export class ManagementReporter {
 
   /** 发布部署事件并要求至少一个权威接收通道确认。 */
   async publishDeploymentEvent(event: DeviceDeploymentEvent): Promise<void> {
-    const mqttDelivery = this.publishMqttWithAck(this.opts.topics.deploymentEvents, event, false);
-    if (!this.opts.usesHttpReporting) {
-      await mqttDelivery;
-      return;
-    }
-    const [mqttResult, httpResult] = await Promise.allSettled([
-      mqttDelivery,
-      this.postReport("deployment", event),
-    ]);
-    if (mqttResult.status === "rejected") {
-      console.warn("[DEPLOYMENT] MQTT event delivery failed; HTTPS remains authoritative", mqttResult.reason);
-    }
-    if (httpResult.status === "rejected") {
-      console.warn("[DEPLOYMENT] HTTPS event delivery failed; MQTT PUBACK remains authoritative", httpResult.reason);
-    }
-    if (mqttResult.status === "rejected" && httpResult.status === "rejected") {
-      throw new Error("DEPLOYMENT_EVENT_DELIVERY_FAILED");
-    }
+    await this.deliverReport("deployment", this.opts.topics.deploymentEvents, event, false);
   }
 
   /** 重放 Supervisor 生成但尚未上报的回滚结果。 */
@@ -317,7 +375,7 @@ export class ManagementReporter {
   }
 }
 
-/** 管理本地设备事件观察脚本（battery/network/sms/notification）的拉起、轮询与恢复。 */
+/** 管理本地设备事件观察脚本的拉起、轮询与恢复。 */
 export class DeviceEventObserverRunner {
   private watcher: NodeJS.Timeout | null = null;
   private restartTimer: NodeJS.Timeout | null = null;

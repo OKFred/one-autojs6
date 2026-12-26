@@ -78,17 +78,19 @@ v2 客户端没有远程 JavaScript/Shell 执行实现，也不订阅旧公共�
 
 - `battery`
 - `network`
-- `sms`
 - `notification`
 
-通知监听支持 `packageAllowList` 和 `packageDenyList`。电量、网络只在状态变化时产生事件；短信和通知每次产生事件。事件包含唯一 `eventId`，统一发布到 `autojs6/v2/devices/{deviceId}/events`。Observer 日志不会记录号码或正文；共享存储中的事件交换文件采用原子轮转，读取后立即删除，避免敏感正文长期残留。
+短信采集和上报暂时关闭。保留 `events.sms` 配置，旧配置中的 `enabled: true` 不会重新开启监听。通知监听在读取正文前排除可识别的默认短信应用及常见系统短信应用。
+
+通知监听支持 `packageAllowList` 和 `packageDenyList`。电量、网络只在状态变化时产生事件。事件包含唯一 `eventId`，统一发布到 `autojs6/v2/devices/{deviceId}/events`。Observer 日志不会记录号码或正文；共享存储中的事件交换文件采用原子轮转，读取后立即删除，避免敏感正文长期残留。
 
 ## 设备主动上报
 
 - Presence 每 60 秒上报一次，只包含状态和时间；MQTT retained + Will 支持 Node 立即判定异常离线。
 - Device Info 在每个进程中只采集一次。重连会重发内存缓存，不会重复读取 IMEI、序列号等敏感标识。
 - IMEI 会尝试读取最多四个卡槽并去重；读取失败标记为 `unavailable`，不会阻止客户端运行。
-- Node 模式使用 MQTT。Worker 模式在配置中将 `report.transport` 设为 `http`，并通过环境变量提供 `AUTOJS6_REPORT_TOKEN`；`both` 可用于迁移期双上报，事件依靠相同 `eventId` 幂等。
+- Node 模式使用 `report.transport=mqtt`。存在设备管理 URL 或显式选择 `both` 时，心跳、设备信息、事件、网络分流状态和部署回执优先通过 MQTT（至少 QoS 1）投递。断线、发布失败、Broker 明确返回无匹配订阅者（包括 retained 消息）或 5 秒未确认时才使用带设备令牌的 HTTPS。两路共用同一消息，迟到的投递依靠原有标识幂等处理。
+- 无 MQTT 消费者的 Worker 应配置 `report.transport=http` 和 `AUTOJS6_REPORT_TOKEN`。设备管理订阅和升级就绪检查仍需 MQTT；只提供 MQTT 的独立遥测和运维主题不改道。
 
 HTTPS 地址应指向设备业务根路径，例如：
 
@@ -97,6 +99,35 @@ AUTOJS6_REPORT_URL=https://example.com/api/v1/admin/mobile/device
 ```
 
 令牌由管理端“设备状态”抽屉生成或重置，明文只显示一次，不应写入 `autojs6-config.json` 或日志。
+
+### 可选的本机 TCP 转发
+
+当设备需要通过本机转发访问管理服务时，先单独启动仅监听 IPv4 回环地址的 SSH 本地端口转发。
+在 `device/management.env` 中设置设备上报地址及本地监听端口，另在环境配置中将
+`ops.allowedWsOrigins` 设为同一主机的 WSS 源，例如 `["wss://gate.example"]`。
+
+```text
+AUTOJS6_REPORT_URL=https://gate.example/api/v1/admin/mobile/device
+AUTOJS6_GATE_VISITOR_PORT=18443
+```
+
+默认使用 Node 的受信任证书。若专用设备入口由私有 CA 签发，可在同一管理文件中增加
+`AUTOJS6_GATE_VISITOR_CA_FILE=/absolute/private/device/gate-ca.pem`。该文件只放一个
+PEM 格式的 CA 公钥证书，不能包含私钥。使用设备私有目录中的绝对路径，文件由运行用户或
+root 持有，建议权限为 `0600`。客户端启动时会拒绝符号链接、组或其他用户可写的文件和无效 CA。
+更换后重启客户端。指定后仅此转发的 HTTPS 和 WSS 使用该 CA，仍校验证书链和主机名。
+其余连接的信任设置保持不变。部署环境不能覆盖端口或 CA 文件路径。
+
+启用后，管理上报、任务回调、短期运维与发布归档下载仅连接 `127.0.0.1:18443`。
+TLS 仍按原域名发送 SNI 并校验证书。设备端保留 Host、路径及签名查询串，拒绝异源请求和重定向。
+发布及场景包应在同一 HTTPS 源上生成 S3 路径式预签名 GET 地址，路径为
+`/<bucket>/mobile-client/releases/<version>/<sha256>.tar.gz` 或
+`/<bucket>/mobile-client/scenarios/<id>/<version>/<sha256>.tar.gz`。
+下载请求不附带设备令牌。上游专用入口也应只允许上述设备接口和签名归档，拒绝管理网页、登录及其他 API。
+
+端口允许 1024–65535。部署配置不能覆盖设备管理地址或接管该端口。
+转发不可用时请求失败，不回退到普通网络。删除端口变量并重启客户端可恢复默认连接方式。
+此选项不会调整系统代理、DNS、MQTT、SSH 或独立远程控制中继。
 
 ## 短期设备运维 WSS
 
@@ -190,12 +221,12 @@ manifest；调试 helper 时可将构建产物临时放到 `/data/local/tmp` 做
 
 ## Node 与 Worker 结果回传
 
-任务包含 `callbackUrl` 时，手机会同时发送 MQTT 结果和 HTTP 结果。Node Server 通过 taskId、deviceId、scriptId、traceId 幂等落库：Node 运行时可依赖 MQTT Listener，Worker 运行时通过 HTTP callback 收取结果。
+任务终态先落盘，再优先等待 MQTT 确认。仅当 MQTT 失败或使用 HTTP 模式时才调用任务指定的同源 HTTPS `callbackUrl`，不跟随重定向。任何一路确认后清除本地条目，否则保留并重放，最长 24 小时。Broker 确认不等同于数据库提交，Node 端须有持久订阅并按 taskId、deviceId、scriptId、traceId 幂等落库。
 
 ## 任务堆栈与终止
 
 手机客户端将当前运行项和优先级队列以 QoS 1 retained 快照发布到
-`autojs6/v2/devices/<deviceId>/task-state`，并使用设备令牌把同一载荷 POST 到
+`autojs6/v2/devices/<deviceId>/task-state`。确认服务端订阅并处理该主题后，设置 `report.taskStateMqttConsumer=true` 即可采用相同的 MQTT 优先策略。默认兼容仅通过 HTTPS 接收任务队列的后台：任务状态变化立即同步，持续空闲时每 30 秒同步一次（失败后下一轮重试），以满足 60 秒有效期。同步时使用设备令牌把快照 POST 到
 `<report.httpBaseUrl>/report/task-state`，因此 Node 与 Worker 使用同一合同。状态变化时立即上报，静默期间每 15 秒重发。快照包含每进程固定的 `sessionId/sessionStartedAt` 和 session 内严格递增的 `revision`；服务端必须按三者幂等，重复或旧 revision 不得刷新观察时间。`createdAt` 是手机实际入队时间，`position` 从 1 开始并保持真实出队顺序。手机客户端队列最多 256 项，完整快照拒绝超过 256 KiB。快照只包含任务 ID、脚本 ID、优先级、时间、位置和是否可取消，绝不包含参数、素材路径或文案。
 
 服务端可向 `autojs6/v2/devices/<deviceId>/task-control` 发送严格的单任务取消命令：

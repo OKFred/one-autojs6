@@ -141,15 +141,7 @@ PC Server provides the following HTTP endpoints:
   node --env-file=pc/.env test/scripts/test_browser.js
   ```
 
-  Or run `test/scripts/test_sms.js` to fetch all SMS records from the mobile database and print them as a neat console table:
-
-  ```bash
-  # Run directly
-  node test/scripts/test_sms.js
-
-  # Run with configuration
-  node --env-file=pc/.env test/scripts/test_sms.js
-  ```
+  SMS collection and reporting are paused. The SMS test script exits without dispatching a task.
 
 - **Response**:
   ```json
