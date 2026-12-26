@@ -172,7 +172,7 @@ export class LocalTaskBridge implements ScenarioExecutionPort, TaskResultSinkPor
       this.leases.set(taskId,{socket});
       socket.setTimeout(timeoutMs+30000);
     }
-    await this.queue.submitTask(request);
+    await this.queue.submitTask(request, "local");
     if (!lease) reply(this.read(taskId));
   }
 

@@ -1,6 +1,7 @@
 import {
   MOBILE_PROTOCOL_VERSION,
   parseMobileTaskDispatch,
+  type ScenarioBinding,
   type MobileTaskMode,
   type MobileTaskPriority,
   type MobileTaskResultPayload,
@@ -26,6 +27,7 @@ export interface DeviceTaskRequest {
   deviceId: string;
   scriptId: string;
   scriptVersion?: number;
+  scenario?: ScenarioBinding;
   params: Record<string, unknown>;
   timeoutMs: number;
   createdAt: number;
@@ -84,7 +86,7 @@ export interface DeviceInfoPayload {
     serialStatus: IdentifierAvailability;
   };
   capabilities: {
-    trustedScripts: Array<{ scriptId: string; version: number }>;
+    trustedScripts: Array<{ scriptId: string; version: number; scenario?: ScenarioBinding }>;
     root: boolean;
     deployment: {
       protocolVersion: 1;

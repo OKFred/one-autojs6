@@ -15,8 +15,8 @@ importers:
         specifier: 0.3.0
         version: 0.3.0
       '@this-time-tech/rpa-mobile-protocol':
-        specifier: 0.3.0
-        version: 0.3.0
+        specifier: 0.4.0
+        version: 0.4.0
       dotenv:
         specifier: ^16.4.7
         version: 16.4.7
@@ -300,6 +300,9 @@ packages:
 
   '@this-time-tech/rpa-mobile-protocol@0.3.0':
     resolution: {integrity: sha512-XZUPhgxgbWmB+2pdFn5Ow61AUH+p74ecclvJ1SHiAAj6x1Rm7nGUepJx8pibf9XMJWYiyNBt3KhV4uIQDBTyPQ==, tarball: https://npm.pkg.github.com/download/@this-time-tech/rpa-mobile-protocol/0.3.0/9d7cdf00461cea2c476b5dadc8dd3cd802c93169}
+
+  '@this-time-tech/rpa-mobile-protocol@0.4.0':
+    resolution: {integrity: sha512-M1Mk7UYzcUEz1AYp60+mskKBz9bil/QMdlZOGv5/ZPr582yW2pv2zU2UL6MdByUIuW6HrDUFpFRlDX2dAfcuIw==, tarball: https://npm.pkg.github.com/download/@this-time-tech/rpa-mobile-protocol/0.4.0/f4af9bd19a6b7df3d3c026c41352830e82c5a440}
 
   '@types/json-schema@7.0.15':
     resolution: {integrity: sha512-5+fP8P8MFNC+AyZCDxrB2pkZFPGzqQWUzpSeuuVLvm8VMcorNYavBqoFcxK8bQz4Qsbn4oUEEem4wDLfcysGHA==}
@@ -962,6 +965,10 @@ snapshots:
       '@this-time-tech/rpa-mobile-protocol': 0.3.0
 
   '@this-time-tech/rpa-mobile-protocol@0.3.0':
+    dependencies:
+      '@this-time-tech/rpa-core': 0.2.0
+
+  '@this-time-tech/rpa-mobile-protocol@0.4.0':
     dependencies:
       '@this-time-tech/rpa-core': 0.2.0
 

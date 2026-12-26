@@ -54,6 +54,7 @@ export interface TaskOrchestratorOptions {
   resultSink: TaskResultSinkPort;
   autoJsRunner: AutoJsRunnerPort;
   onStateSnapshot: (snapshot: DeviceTaskStateSnapshot) => void;
+  claimScenarioTask?: (request: DeviceTaskRequest) => boolean;
   registry?: TaskRegistryPort;
   scenarioPort?: ScenarioExecutionPort;
   networkRouting?: NetworkRoutingTaskPort;

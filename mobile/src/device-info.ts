@@ -86,7 +86,7 @@ function availability(value: string | null | string[]): IdentifierAvailability {
 export async function collectDeviceInfo(
   deviceId: string,
   clientVersion: string,
-  trustedScripts: Array<{ scriptId: string; version: number }>,
+  trustedScripts: DeviceInfoPayload["capabilities"]["trustedScripts"],
   deployment: DeploymentRuntimeInfo,
   ops: { enabled: boolean; operations: string[] },
 ): Promise<DeviceInfoPayload> {

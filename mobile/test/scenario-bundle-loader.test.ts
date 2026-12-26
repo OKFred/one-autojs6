@@ -7,6 +7,8 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 import { loadConfig } from "../src/config.js";
+import { claimScenarioTask } from "../src/scenario-admission.js";
+import { parseDeviceTaskRequest } from "../src/protocol.js";
 import {
   DeploymentManager,
   type PendingActivation,
@@ -194,6 +196,7 @@ export async function executeTask(ctx) {
       {
         scriptId: "demo.workflow.execute",
         title: "Demo Client Workflow",
+        control: { mode: "remote" },
         kind: "client",
         entryFile: clientEntryRel,
         version: 1,
@@ -554,6 +557,28 @@ try {
     references: config.scenarioBundles,
   });
   assert.equal(activated.length, 1);
+  assert.equal(getRegisteredScript("demo.ui.observe")?.scenario, undefined);
+  const binding = getRegisteredScript("demo.workflow.execute")?.scenario;
+  assert.deepEqual(binding, {
+    bundleId: "demo-automation", bundleVersion: "v1.2.0", artifactSha256: scenarioArtifact.digest,
+  });
+  const remote = parseDeviceTaskRequest({
+    protocolVersion: 2, taskId: "sc_" + crypto.randomUUID(), traceId: crypto.randomUUID(),
+    deviceId: "phone-001", scriptId: "demo.workflow.execute", scriptVersion: 1, scenario: binding,
+    params: { mode: "preview" }, timeoutMs: 45_000, createdAt: 1_000, expiresAt: 46_000,
+    priority: "LOW", preemptRunning: false,
+  });
+  assert.equal(claimScenarioTask(deploymentRoot, remote, 2_000), true);
+  assert.equal(claimScenarioTask(deploymentRoot, remote, 3_000), false);
+  const installedManifest = path.join(installedBundleDir, "scenario-manifest.json");
+  const originalManifest = fs.readFileSync(installedManifest);
+  fs.appendFileSync(installedManifest, " ");
+  await assert.rejects(
+    activateScenarioBundles({ deploymentRoot, references: config.scenarioBundles }),
+    { code: "SCENARIO_IMMUTABILITY_VIOLATION" },
+  );
+  fs.writeFileSync(installedManifest, originalManifest);
+  assert.deepEqual(getRegisteredScript("demo.workflow.execute")?.scenario, binding);
 
   const trustedScripts = listRegisteredScripts()
     .filter(({ scriptId }) => config.security.allowedScriptIds.includes(scriptId))
